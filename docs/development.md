@@ -188,21 +188,7 @@ docker run --rm -p 127.0.0.1:3000:3000 home-link
 
 ## Androidアプリ
 
-アプリは `android/` にあります。JDK 17と[Android SDK Command-line Tools](https://developer.android.com/studio#command-tools)を用意します。
-以下のパスは、それぞれの場所に置き換えてください。
-
-```sh
-export JAVA_HOME=/path/to/jdk17
-export ANDROID_HOME=/path/to/android-sdk
-export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-sdkmanager --licenses
-sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'platform-tools'
-cd android
-./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
-```
-
-APKは `android/app/build/outputs/apk/debug/app-debug.apk` に出力します。
-package IDは `dev.miyabisun.homelink` です。
+Android クライアント（package ID `dev.miyabisun.homelink`）は独立リポジトリ [miyabisun/home-link-android](https://github.com/miyabisun/home-link-android) へ分離しています。ビルド手順・リリース署名・自己更新の詳細はそちらの README を参照してください。
 接続先はAPKに埋め込みません。端末の `home-link.yaml`（[README](../README.md#接続先を設定する)）か、アプリの「接続先の設定」で決めます。
 接続先のホストは決まっていないため、平文HTTPはすべてのホストに許可しています（`app/src/main/res/xml/network_security_config.xml`）。
 

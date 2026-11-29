@@ -1,4 +1,0 @@
-<network-security-config xmlns:tools="http://schemas.android.com/tools">
-    <!-- The endpoints are set on the phone (home-link.yaml) and may be any host over plain HTTP. -->
-    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration" />
-</network-security-config>
