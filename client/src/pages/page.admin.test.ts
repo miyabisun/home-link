@@ -527,7 +527,7 @@ describe("the air conditioners", () => {
           ...unit,
           sensor: { id: 6, name: "寝室・温湿度計" },
           reading: { temperature: 28.3, humidity: 52 },
-          reason: "室温が28.3℃で26℃を超えているが、冷房25℃で運転中",
+          reason: "室温が28.3℃で25℃を超えているが、冷房25℃で運転中",
         },
       ],
     };
@@ -536,7 +536,7 @@ describe("the air conditioners", () => {
       expect(texts(".outdoor")).toEqual(["外気温 30.2℃ 16:15"]),
     );
     expect(texts(".reason")).toEqual([
-      "室温が28.3℃で26℃を超えているが、冷房25℃で運転中",
+      "室温が28.3℃で25℃を超えているが、冷房25℃で運転中",
     ]);
 
     // Once registered, a reload shows the settings closed, with the address in them.

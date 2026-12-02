@@ -718,8 +718,8 @@ SwitchBotの温度計は、最後の受信から5分を過ぎると使いませ�
 
 | 室温 | 送るもの |
 | --- | --- |
-| 26℃を超える | 冷房25℃（冷房25℃で運転中なら送らない） |
-| 22〜26℃ | 暖房中なら止める。ほかは何も送らない |
+| 25℃を超える | 冷房25℃（冷房25℃で運転中なら送らない） |
+| 22〜25℃ | 暖房中なら止める。ほかは何も送らない |
 | 22℃未満 | 冷房・除湿などの運転を止める。暖房中は止めない |
 | 15℃未満 | 暖房20℃（暖房20℃で運転中なら送らない） |
 
@@ -736,14 +736,14 @@ SwitchBotの温度計は、最後の受信から5分を過ぎると使いませ�
 curl -s localhost:5011/api/aircon
 # {"aircons":[{"id":23,"name":"エアコン","state":"connected","on":true,"mode":"cool","setpoint":25.0,
 #              "sensor":{"id":27,"name":"寝室・温湿度計"},"reading":{"temperature":26.4,"humidity":48.2},
-#              "reason":"室温が26.4℃で26℃を超えているが、冷房25℃で運転中"},
+#              "reason":"室温が26.4℃で25℃を超えているが、冷房25℃で運転中"},
 #             {"id":28,"name":"リビングのエアコン","state":"connected","on":false,"mode":"cool","setpoint":26.0,
 #              "sensor":{"id":null,"name":"リビング"},"reading":{"temperature":24.1,"humidity":61.0},
-#              "reason":"室温が24.1℃で22〜26℃のため、変えない"}],
+#              "reason":"室温が24.1℃で22〜25℃のため、変えない"}],
 #  "outdoor":{"temperature":15.0,"at":"2026-11-06T20:00:00+09:00","fetched_at":"2026-11-06T20:00:12+09:00","fresh":true},
 #  "location":{"name":"東京都新宿区西新宿二丁目８番","latitude":35.689629,"longitude":139.691772,"registered":true},
 #  "runs":[{"at":"2026-11-06T20:00:12+09:00","trigger":"scheduled","aircon":"リビングのエアコン","aircon_id":28,"sensor":"リビング",
-#           "temperature":24.1,"humidity":61.0,"outdoor":15.0,"command":null,"reason":"室温が24.1℃で22〜26℃のため、変えない","result":"unchanged"},…]}
+#           "temperature":24.1,"humidity":61.0,"outdoor":15.0,"command":null,"reason":"室温が24.1℃で22〜25℃のため、変えない","result":"unchanged"},…]}
 ```
 
 `runs` の `result` は次のどれかです。

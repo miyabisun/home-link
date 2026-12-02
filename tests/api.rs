@@ -6415,7 +6415,7 @@ async fn the_sensor_drives_the_aircon_under_its_label_unless_switched_off() {
     for device in [&aircon, &bedroom, &silent] {
         assert_eq!(assign(&app, device, &[&label]).await.0, StatusCode::OK);
     }
-    // Above 26℃: cooling at 25℃, once.
+    // Above 25℃: cooling at 25℃, once.
     home.adjust_aircon(NIGHT).await;
     assert_eq!(aircon_writes(&commands), cool(25, 2600));
     commands.lock().unwrap().clear();
@@ -6434,18 +6434,18 @@ async fn the_sensor_drives_the_aircon_under_its_label_unless_switched_off() {
     );
     assert_eq!(
         view["aircons"][0]["reason"],
-        "室温が28.3℃で26℃を超えているが、冷房25℃で運転中"
+        "室温が28.3℃で25℃を超えているが、冷房25℃で運転中"
     );
     assert!(view.get("target").is_none(), "{view}");
 
-    // 22–26℃ leaves it; below 22℃ stops the cooling, once.
+    // 22–25℃ leaves it; below 22℃ stops the cooling, once.
     for (tenths, writes) in [(220, vec![]), (219, vec!["Off".to_owned()]), (219, vec![])] {
         room(tenths);
         home.adjust_aircon(NIGHT + 1200).await;
         assert_eq!(aircon_writes(&commands), writes, "{tenths}");
         commands.lock().unwrap().clear();
     }
-    // Below 15℃: heating at 20℃, kept heating below 22℃ and stopped from it, once; above 26℃ cooling again.
+    // Below 15℃: heating at 20℃, kept heating below 22℃ and stopped from it, once; above 25℃ cooling again.
     room(149);
     home.adjust_aircon(NIGHT + 1800).await;
     assert_eq!(
@@ -6465,7 +6465,7 @@ async fn the_sensor_drives_the_aircon_under_its_label_unless_switched_off() {
         assert_eq!(aircon_writes(&commands), writes, "{tenths}");
         commands.lock().unwrap().clear();
     }
-    room(270);
+    room(251);
     home.adjust_aircon(NIGHT + 3000).await;
     assert_eq!(aircon_writes(&commands), cool(25, 2200));
     commands.lock().unwrap().clear();
@@ -6583,7 +6583,7 @@ async fn each_aircon_follows_the_sensor_under_its_own_label() {
         (
             &json!("寝室のエアコン"),
             &json!({ "id": sensor["id"], "name": "寝室・温湿度計" }),
-            &json!("室温が22.0℃で22〜26℃のため、変えない")
+            &json!("室温が22.0℃で22〜25℃のため、変えない")
         )
     );
     assert_eq!(
@@ -6814,7 +6814,7 @@ async fn each_aircon_run_is_logged_on_one_line_without_the_address() {
         lines[1]
     );
     assert!(
-        lines[1].contains("reason=\"室温が28.3℃で26℃を超えたため、冷房25℃にする\""),
+        lines[1].contains("reason=\"室温が28.3℃で25℃を超えたため、冷房25℃にする\""),
         "{}",
         lines[1]
     );
@@ -7255,7 +7255,7 @@ async fn the_aircon_runs_record_the_outside_of_the_registered_address() {
     );
     assert_eq!(
         view["aircons"][0]["reason"],
-        "室温が24.5℃で22〜26℃のため、変えない"
+        "室温が24.5℃で22〜25℃のため、変えない"
     );
 
     // Two weeks of runs, oldest first, with what each saw and why.

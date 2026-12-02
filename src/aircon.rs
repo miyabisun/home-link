@@ -1,4 +1,4 @@
-//! What a room's sensor tells the air conditioner under the same label, for now: above 26℃
+//! What a room's sensor tells the air conditioner under the same label, for now: above 25℃
 //! cool at 25℃, below 15℃ heat at 20℃, below 22℃ stop whatever else it runs, from 22℃ stop
 //! the heating, and otherwise leave it as it is.
 //!
@@ -50,7 +50,7 @@ pub struct Running {
 }
 
 /// Above this the room is cooled.
-pub const COOL_ABOVE: f64 = 26.0;
+pub const COOL_ABOVE: f64 = 25.0;
 /// The setpoint it is cooled to.
 pub const COOL_TO: u8 = 25;
 /// Below this the room is heated.
@@ -142,10 +142,10 @@ fn celsius(value: f64) -> String {
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Hot(room) => write!(f, "室温が{}で26℃を超えたため、冷房25℃にする", celsius(room)),
+            Self::Hot(room) => write!(f, "室温が{}で25℃を超えたため、冷房25℃にする", celsius(room)),
             Self::Cooling(room) => write!(
                 f,
-                "室温が{}で26℃を超えているが、冷房25℃で運転中",
+                "室温が{}で25℃を超えているが、冷房25℃で運転中",
                 celsius(room)
             ),
             Self::Cold(room) => write!(
@@ -170,7 +170,7 @@ impl fmt::Display for Why {
                 celsius(room)
             ),
             Self::Stopped(room) => write!(f, "室温が{}で、止まっているためそのまま", celsius(room)),
-            Self::Warm(room) => write!(f, "室温が{}で22〜26℃のため、変えない", celsius(room)),
+            Self::Warm(room) => write!(f, "室温が{}で22〜25℃のため、変えない", celsius(room)),
         }
     }
 }
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn from_22_heating_stops() {
-        for room in [22.0, 24.0, 26.0] {
+        for room in [22.0, 24.0, 25.0] {
             assert_eq!(sent(room, HEATING), Some(Command::Off));
         }
         assert_eq!(decide(22.0, HEATING).why, Why::Warmed(22.0));
@@ -302,9 +302,9 @@ mod tests {
     }
 
     #[test]
-    fn above_26_cools_at_25_whatever_it_runs() {
+    fn above_25_cools_at_25_whatever_it_runs() {
         for running in [OFF, HEATING] {
-            assert_eq!(sent(26.1, running), Some(on(Mode::Cool, 25)));
+            assert_eq!(sent(25.1, running), Some(on(Mode::Cool, 25)));
         }
         // Cooling at another setpoint is set to 25℃.
         let colder = Running {
@@ -312,15 +312,15 @@ mod tests {
             ..COOLING
         };
         assert_eq!(sent(30.0, colder), Some(on(Mode::Cool, 25)));
-        assert_eq!(sent(26.1, COOLING), None);
-        assert_eq!(decide(26.1, COOLING).why, Why::Cooling(26.1));
+        assert_eq!(sent(25.1, COOLING), None);
+        assert_eq!(decide(25.1, COOLING).why, Why::Cooling(25.1));
     }
 
     #[test]
-    fn from_22_to_26_nothing_but_heating_is_touched() {
+    fn from_22_to_25_nothing_but_heating_is_touched() {
         for running in [OFF, COOLING] {
             assert_eq!(sent(22.0, running), None);
-            assert_eq!(sent(26.0, running), None);
+            assert_eq!(sent(25.0, running), None);
         }
     }
 
@@ -340,11 +340,15 @@ mod tests {
         );
         assert_eq!(
             decide(24.0, COOLING).why.to_string(),
-            "室温が24.0℃で22〜26℃のため、変えない"
+            "室温が24.0℃で22〜25℃のため、変えない"
         );
         assert_eq!(
             decide(27.5, OFF).why.to_string(),
-            "室温が27.5℃で26℃を超えたため、冷房25℃にする"
+            "室温が27.5℃で25℃を超えたため、冷房25℃にする"
+        );
+        assert_eq!(
+            decide(25.5, COOLING).why.to_string(),
+            "室温が25.5℃で25℃を超えているが、冷房25℃で運転中"
         );
     }
 

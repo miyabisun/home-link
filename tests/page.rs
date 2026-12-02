@@ -353,7 +353,7 @@ fn with_devices(label: i64) -> Value {
     let unit = json!({"id": 5, "name": "エアコン", "state": "connected", "on": true, "mode": "cool",
         "setpoint": 25, "sensor": {"id": 6, "name": "寝室・温湿度計"},
         "reading": {"temperature": 26.7, "humidity": 57},
-        "reason": "室温が26.7℃で26℃を超えたため、冷房25℃にする"});
+        "reason": "室温が26.7℃で25℃を超えたため、冷房25℃にする"});
     let ok = |step: String| json!({"step": step, "result": "ok"});
     json!({
         "GET /api/meter": {"address": "AA:BB:CC:DD:EE:01", "name": null,
@@ -366,7 +366,7 @@ fn with_devices(label: i64) -> Value {
             "aircons": [unit, {"id": 999, "name": "リビングのエアコン", "state": "connected", "on": false,
                 "mode": "cool", "setpoint": 25, "sensor": {"id": null, "name": "リビング"},
                 "reading": {"temperature": 24.1, "humidity": 61},
-                "reason": "室温が24.1℃で22〜26℃のため、変えない"}],
+                "reason": "室温が24.1℃で22〜25℃のため、変えない"}],
             "outdoor": {"temperature": 30.2, "at": "2026-10-24T16:15:00+09:00",
                 "fetched_at": "2026-10-24T16:20:03+09:00", "fresh": true},
             "location": {"name": "東京都新宿区西新宿二丁目８番", "latitude": 35.689_629,
