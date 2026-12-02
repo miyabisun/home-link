@@ -1038,14 +1038,64 @@ const TUNING_LIGHTS: [(&str, &str); 6] = [
     ("Plainco", "plain"),
 ];
 
+fn config_from_yaml(yaml: &str) -> home_link::config::Config {
+    home_link::config::parse(yaml).expect("test yaml must be valid")
+}
+
+/// Standard light curve used by lighting integration tests:
+/// 22:00–24:00 holds level 102 / 3000K; 00:00–sunrise holds level 51 / 3000K;
+/// sunrise–10:00 ramps to level 203 / 5000K; sunset–22:00 ramps back to 102 / 3000K.
+fn lights_config() -> home_link::config::Config {
+    config_from_yaml(
+        r#"
+lights:
+  - at: "00:00"
+    level: 51
+    kelvin: 3000
+    hold: true
+  - at: sunrise
+    earliest: "05:00"
+    level: 102
+    kelvin: 3000
+  - at: "10:00"
+    level: 203
+    kelvin: 5000
+  - at: sunset
+    level: 203
+    kelvin: 5000
+  - at: "22:00"
+    level: 102
+    kelvin: 3000
+    hold: true
+"#,
+    )
+}
+
+/// Standard aircon rule used by aircon integration tests.
+fn aircon_config() -> home_link::config::Config {
+    config_from_yaml(
+        r"
+aircon:
+  default:
+    cool_above: 25.0
+    cool_to: 25
+    stop_below: 22.0
+    heat_below: 15.0
+    heat_to: 20
+    heat_until: 22.0
+",
+    )
+}
+
 /// A home over `tuning_nodes` whose lights are all in the ledger, unnamed, under the
-/// auto label "ambient", with the test's connection to the ledger.
-async fn auto_home(
+/// auto label "ambient", with `config` loaded and the test's connection to the ledger.
+async fn auto_home_with_config(
     addr: SocketAddr,
     clock: Option<fn() -> i64>,
+    config: home_link::config::Config,
 ) -> (home_link::Home, Router, rusqlite::Connection) {
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")));
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_config(config);
     let home = match clock {
         Some(clock) => home.with_clock(clock),
         None => home,
@@ -1062,6 +1112,13 @@ async fn auto_home(
         assert_eq!(assign(&app, &device, &[&ambient]).await.0, StatusCode::OK);
     }
     (home, app, sql)
+}
+
+async fn auto_home(
+    addr: SocketAddr,
+    clock: Option<fn() -> i64>,
+) -> (home_link::Home, Router, rusqlite::Connection) {
+    auto_home_with_config(addr, clock, lights_config()).await
 }
 
 /// 2026-10-05 23:00 in Tokyo: night, level 102 and 3000 K (333 mired).
@@ -1116,17 +1173,6 @@ fn decisions(run: &Value) -> Vec<(Value, Value, Value)> {
         .collect()
 }
 
-async fn enable(app: &Router) {
-    let (status, body) = call(
-        app,
-        "PUT",
-        "/api/lights/schedule",
-        Some(json!({ "enabled": true })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
 fn level(level: u64) -> Value {
     json!({ "level": level, "transitionTime": 300, "optionsMask": 0, "optionsOverride": 0 })
 }
@@ -1144,7 +1190,6 @@ async fn scheduled_adjustment_writes_only_to_lights_read_as_on() {
     };
     let (addr, commands, _) = fake_light_server(tuning_nodes(), fake).await;
     let (home, app, _) = auto_home(addr, None).await;
-    enable(&app).await;
 
     home.adjust(NIGHT, "scheduled").await;
 
@@ -1244,7 +1289,6 @@ async fn a_light_no_longer_at_the_values_sent_is_sent_them_again_unless_manual()
     let edits = fake.edits.clone();
     let (addr, commands, _) = fake_light_server(tuning_nodes(), fake).await;
     let (home, app, _) = auto_home(addr, None).await;
-    enable(&app).await;
     home.adjust(NIGHT, "scheduled").await;
     for light in [(1, 3), (5, 1)] {
         assert_eq!(
@@ -1300,7 +1344,6 @@ async fn an_adjustment_is_not_held_up_by_lights_that_never_answer() {
     };
     let (addr, commands, _) = fake_light_server(nodes, fake).await;
     let (home, app, _) = auto_home(addr, None).await;
-    enable(&app).await;
 
     let started = tokio::time::Instant::now();
     home.adjust(NIGHT, "scheduled").await;
@@ -1386,14 +1429,13 @@ async fn labels_support_create_list_update_assign_and_delete() {
     let (_, labels) = call(&app, "GET", "/api/labels", None).await;
     assert_eq!(labels[0]["device_count"], 1);
 
-    // Updating merges; null takes the override away; a schedule replaces the last.
+    // Updating merges; null takes the override away.
     let uri = format!("/api/labels/{id}");
     let (status, label) = call(
         &app,
         "PATCH",
         &uri,
-        Some(json!({ "override_level": null, "override_kelvin": null, "auto": true,
-                     "schedule": [{ "time": "05:00", "on": false }, { "time": "00:00", "on": true }] })),
+        Some(json!({ "override_level": null, "override_kelvin": null, "auto": true })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{label}");
@@ -1406,17 +1448,21 @@ async fn labels_support_create_list_update_assign_and_delete() {
         ),
         (&json!("work"), &json!(true), &Value::Null, &Value::Null)
     );
-    assert_eq!(
-        label["schedule"],
-        json!([{ "time": "00:00", "on": true }, { "time": "05:00", "on": false }])
-    );
-    let (_, label) = call(&app, "PATCH", &uri, Some(json!({ "name": "ambient" }))).await;
-    assert_eq!(
-        (&label["auto"], label["schedule"].as_array().unwrap().len()),
-        (&json!(true), 2)
-    );
-    let (_, label) = call(&app, "PATCH", &uri, Some(json!({ "schedule": [] }))).await;
     assert_eq!(label["schedule"], json!([]));
+    let (_, label) = call(&app, "PATCH", &uri, Some(json!({ "name": "ambient" }))).await;
+    assert_eq!(label["auto"], json!(true));
+    // Daily schedules are managed in the YAML configuration, not mutated via the label API.
+    let (status, refused) = call(
+        &app,
+        "PATCH",
+        &uri,
+        Some(json!({ "schedule": [{ "time": "00:00", "on": true }] })),
+    )
+    .await;
+    assert_eq!(
+        (status, &refused["error"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_label"))
+    );
 
     // Deleting a label in use unassigns its devices.
     let (status, _) = call(&app, "DELETE", &uri, None).await;
@@ -1636,12 +1682,14 @@ fn opening_a_ledger_with_floors_moves_them_to_labels() {
 }
 
 #[tokio::test]
-async fn adjustment_is_off_until_the_user_enables_it() {
+async fn adjustment_is_off_until_configured() {
     let (addr, commands, _) = fake_light_server(tuning_nodes(), Fake::default()).await;
-    let (home, app, _) = auto_home(addr, None).await;
+    let (home, app, _) =
+        auto_home_with_config(addr, None, home_link::config::Config::default()).await;
     home.adjust(NIGHT, "scheduled").await;
     let (_, body) = call(&app, "GET", "/api/lights/schedule", None).await;
-    assert_eq!(body["settings"]["enabled"], false);
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["keyframes"], json!([]));
     assert_eq!(body["runs"][0]["commands"], 0);
     assert!(
         decisions(&body["runs"][0])
@@ -1664,10 +1712,10 @@ async fn an_auto_labels_off_stops_its_adjustment_until_it_is_on_across_restarts(
     let path = scratch.path().join("home-link.db");
     let db_path = path.to_str().unwrap();
     let ambient = {
-        let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url.clone());
+        let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url.clone())
+            .with_config(lights_config());
         let app = home.router();
         let sql = home_link::open_db(db_path).unwrap();
-        enable(&app).await;
         let ambient = create_label(&app, json!({ "name": "ambient", "auto": true })).await;
         for (vendor, serial) in TUNING_LIGHTS {
             let device = add_device(
@@ -1699,7 +1747,8 @@ async fn an_auto_labels_off_stops_its_adjustment_until_it_is_on_across_restarts(
     assert_eq!(reads(&commands), []);
 
     // A restart keeps the label off.
-    let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url.clone());
+    let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url.clone())
+        .with_config(lights_config());
     let app = home.router();
     // Every ten-minute run through the night and the next day sends nothing.
     for step in 1..=24 * 6 {
@@ -1753,7 +1802,8 @@ async fn an_auto_labels_off_stops_its_adjustment_until_it_is_on_across_restarts(
     home.adjust(NIGHT + 600, "scheduled").await;
     assert_eq!(tunings(&commands), []);
     drop((home, app));
-    let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url);
+    let home = home_link::Home::new(home_link::open_db(db_path).unwrap(), url)
+        .with_config(lights_config());
     let app = home.router();
     home.adjust(NIGHT + 1200, "scheduled").await;
     assert_eq!(tunings(&commands), []);
@@ -1776,7 +1826,6 @@ async fn all_on_writes_the_current_values_to_lights_whose_on_is_reported_late() 
     };
     let (addr, commands, _) = fake_light_server(tuning_nodes(), fake).await;
     let (home, app, _) = auto_home(addr, None).await;
-    enable(&app).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1830,7 +1879,6 @@ const AFTER_MIDNIGHT: i64 = NIGHT + 90 * 60;
 async fn after_midnight_the_schedule_and_all_on_write_half_the_night_level() {
     let (addr, commands, _) = fake_light_server(tuning_nodes(), Fake::default()).await;
     let (home, app, _) = auto_home(addr, Some(|| AFTER_MIDNIGHT)).await;
-    enable(&app).await;
 
     home.adjust(AFTER_MIDNIGHT, "scheduled").await;
     // The lights read as on get half the night's level and its usual colour.
@@ -1878,48 +1926,31 @@ async fn after_midnight_the_schedule_and_all_on_write_half_the_night_level() {
 }
 
 #[tokio::test]
-async fn schedule_settings_merge_and_are_validated() {
+async fn light_schedule_endpoint_is_read_only_and_reflects_config() {
     let app = app();
     let (status, body) = call(&app, "GET", "/api/lights/schedule", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["settings"],
-        json!({ "enabled": false,
-                "morning_end_minute": 600, "day_level": 203, "night_level": 102,
-                "warm_kelvin": 3000, "cool_kelvin": 5000, "late_night_percent": 50 })
-    );
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["keyframes"], json!([]));
     assert!(body.get("intent").is_none(), "{body}");
     assert_eq!(body["runs"], json!([]));
 
-    let (status, body) = call(
+    let (status, _) = call(
         &app,
         "PUT",
         "/api/lights/schedule",
-        Some(json!({ "night_level": 20 })),
+        Some(json!({ "enabled": true })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["settings"]["night_level"], 20);
-    assert_eq!(body["settings"]["day_level"], 203);
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 
-    for bad in [
-        json!({ "night_level": 0 }),
-        json!({ "warm_kelvin": 6000 }),
-        // The coordinates are the home's location's since 0.1.48.
-        json!({ "latitude": 34.69 }),
-        json!({ "morning_end_minute": 1320 }),
-        json!({ "late_night_percent": 0 }),
-        json!({ "late_night_percent": 101 }),
-        json!({ "enable": true }),
-        json!({ "enabled": "yes" }),
-        json!([]),
-    ] {
-        let (status, error) = call(&app, "PUT", "/api/lights/schedule", Some(bad.clone())).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
-        assert_eq!(error["error"], "invalid_schedule", "{bad}");
-    }
-    let (_, body) = call(&app, "GET", "/api/lights/schedule", None).await;
-    assert_eq!(body["settings"]["night_level"], 20);
+    let configured = home_link::Home::new(home_link::open_db(":memory:").unwrap(), None)
+        .with_config(lights_config())
+        .router();
+    let (status, body) = call(&configured, "GET", "/api/lights/schedule", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["keyframes"].as_array().unwrap().len(), 5);
 }
 
 /// How the fake matterjs-server answers `commission_with_code`.
@@ -3508,7 +3539,6 @@ async fn ignored_lights_get_no_switch_and_are_not_counted() {
 async fn ignored_lights_get_no_adjustment() {
     let (addr, commands, _) = fake_light_server(tuning_nodes(), Fake::default()).await;
     let (home, app, _) = auto_home(addr, None).await;
-    enable(&app).await;
     // The Tapo, third in the ledger.
     ignore(&app, &[3]).await;
 
@@ -4484,7 +4514,8 @@ async fn plugs_get_their_kind_and_are_switched_one_at_a_time() {
     };
     let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")));
+    let home =
+        home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_config(lights_config());
     let app = home.router();
     let mut ids = Vec::new();
     for (vendor, serial) in [
@@ -4590,7 +4621,6 @@ async fn plugs_get_their_kind_and_are_switched_one_at_a_time() {
     assert_eq!(sent(&commands), Vec::<Value>::new());
 
     // All on, all off and the adjustment leave every plug alone.
-    enable(&app).await;
     for action in ["on", "off"] {
         let (status, body) = call(&app, "POST", &format!("/api/lights/{action}"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -4784,9 +4814,9 @@ async fn a_labels_on_off_and_toggle_reach_its_lights_and_plugs() {
 async fn only_the_lights_of_an_auto_label_are_adjusted() {
     let (addr, commands, _) = fake_light_server(tuning_nodes(), Fake::default()).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")));
+    let home =
+        home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_config(lights_config());
     let app = home.router();
-    enable(&app).await;
     let ambient = create_label(&app, json!({ "name": "ambient", "auto": true })).await;
     let manual = create_label(&app, json!({ "name": "hallway" })).await;
     let game = create_label(
@@ -4851,9 +4881,10 @@ async fn override_home(
     clock: fn() -> i64,
 ) -> (home_link::Home, Router, [Value; 3]) {
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(clock);
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_clock(clock)
+        .with_config(lights_config());
     let app = home.router();
-    enable(&app).await;
     let ambient = create_label(&app, json!({ "name": "ambient", "auto": true })).await;
     let game = create_label(
         &app,
@@ -5240,7 +5271,6 @@ async fn an_auto_labels_on_waits_on_a_silent_light_once_only() {
     };
     let (addr, commands, _) = fake_light_server(tuning_nodes(), fake).await;
     let (_, app, _) = auto_home(addr, Some(|| NIGHT)).await;
-    enable(&app).await;
     let (_, labels) = call(&app, "GET", "/api/labels", None).await;
     let started = std::time::Instant::now();
     let (status, body) = label_op(&app, &labels[0], "on").await;
@@ -5300,18 +5330,31 @@ const MIDNIGHT: i64 = NIGHT + 3600;
 async fn schedules_switch_a_label_at_their_times_across_midnight() {
     let (addr, commands, _) = fake_light_server(plug_nodes(), Fake::default()).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")));
+    let home =
+        home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_config(config_from_yaml(
+            r#"
+schedules:
+  - at: "00:00"
+    on: razor
+  - at: "05:00"
+    off: razor
+  - at: "23:30"
+    on: night
+  - at: "01:00"
+    off: night
+"#,
+        ));
     let app = home.router();
-    let razor = create_label(
-        &app,
-        json!({ "name": "razor", "schedule": [{ "time": "00:00", "on": true }, { "time": "05:00", "on": false }] }),
-    )
-    .await;
-    let night = create_label(
-        &app,
-        json!({ "name": "night", "schedule": [{ "time": "23:30", "on": true }, { "time": "01:00", "on": false }] }),
-    )
-    .await;
+    let razor = create_label(&app, json!({ "name": "razor" })).await;
+    assert_eq!(
+        razor["schedule"],
+        json!([{ "time": "00:00", "on": true }, { "time": "05:00", "on": false }])
+    );
+    let night = create_label(&app, json!({ "name": "night" })).await;
+    assert_eq!(
+        night["schedule"],
+        json!([{ "time": "01:00", "on": false }, { "time": "23:30", "on": true }])
+    );
     for (vendor, serial, label) in [("Plugco", "plug-a", &razor), ("Tapo", TAPO, &night)] {
         let device = add_device(
             &app,
@@ -5348,20 +5391,18 @@ async fn a_schedule_due_while_home_link_was_restarting_runs_once_it_is_back() {
     let (addr, commands, _) = fake_light_server(plug_nodes(), Fake::default()).await;
     let scratch = Scratch::new("restart");
     let path = scratch.path().join("home-link.db");
+    let config = config_from_yaml("schedules:\n  - at: \"23:30\"\n    on: plug\n");
     let open = || {
         home_link::Home::new(
             home_link::open_db(path.to_str().unwrap()).unwrap(),
             Some(format!("ws://{addr}/ws")),
         )
+        .with_config(config.clone())
     };
     let home = open();
     let app = home.router();
     let sql = home_link::open_db(path.to_str().unwrap()).unwrap();
-    let plug = create_label(
-        &app,
-        json!({ "name": "plug", "schedule": [{ "time": "23:30", "on": true }] }),
-    )
-    .await;
+    let plug = create_label(&app, json!({ "name": "plug" })).await;
     let device = add_device(
         &app,
         &sql,
@@ -5409,21 +5450,19 @@ async fn a_restart_while_a_schedule_is_sent_again_does_not_send_it_twice() {
     let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
     let scratch = Scratch::new("resend");
     let path = scratch.path().join("home-link.db");
+    let config = config_from_yaml("schedules:\n  - at: \"23:30\"\n    on: both\n");
     let open = || {
         home_link::Home::new(
             home_link::open_db(path.to_str().unwrap()).unwrap(),
             Some(format!("ws://{addr}/ws")),
         )
+        .with_config(config.clone())
         .with_schedule_retry(Duration::from_mins(1))
     };
     let home = open();
     let app = home.router();
     let sql = home_link::open_db(path.to_str().unwrap()).unwrap();
-    let both = create_label(
-        &app,
-        json!({ "name": "both", "schedule": [{ "time": "23:30", "on": true }] }),
-    )
-    .await;
+    let both = create_label(&app, json!({ "name": "both" })).await;
     for (vendor, serial) in [("Tapo", TAPO), ("Plugco", "plug-a")] {
         let device = add_device(
             &app,
@@ -5474,18 +5513,13 @@ async fn schedules_of_missed_minutes_run_and_devices_that_missed_are_sent_again(
     let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
     let (db, sql) = ledger();
     let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_config(config_from_yaml(
+            "schedules:\n  - at: \"23:30\"\n    on: both\n  - at: \"23:31\"\n    on: plug\n",
+        ))
         .with_schedule_retry(Duration::from_millis(200));
     let app = home.router();
-    let both = create_label(
-        &app,
-        json!({ "name": "both", "schedule": [{ "time": "23:30", "on": true }] }),
-    )
-    .await;
-    let plug = create_label(
-        &app,
-        json!({ "name": "plug", "schedule": [{ "time": "23:31", "on": true }] }),
-    )
-    .await;
+    let both = create_label(&app, json!({ "name": "both" })).await;
+    let plug = create_label(&app, json!({ "name": "plug" })).await;
     for (vendor, serial, label) in [
         ("Tapo", TAPO, &both),
         ("Plugco", "plug-a", &both),
@@ -5629,7 +5663,8 @@ async fn after_the_update_the_v0_1_36_widgets_and_lights_behave_as_before() {
         home_link::open_db(path.to_str().unwrap()).unwrap(),
         Some(format!("ws://{addr}/ws")),
     )
-    .with_clock(|| NIGHT);
+    .with_clock(|| NIGHT)
+    .with_config(lights_config());
     let app = home.router();
 
     // What the widget reads: each label's name and whether it is boosted.
@@ -5871,7 +5906,6 @@ async fn mcp_tools_manage_and_switch_labels_over_http() {
             "list_pcs",
             "run_scene",
             "set_device_labels",
-            "set_scenes",
             "sleep_pc",
             "update_label",
             "wake_pc",
@@ -5885,20 +5919,12 @@ async fn mcp_tools_manage_and_switch_labels_over_http() {
     let (_, reply) = mcp(
         &client,
         &base,
-        call_tool(
-            3,
-            "create_label",
-            json!({ "name": "razor",
-            "schedule": [{ "time": "00:00", "on": true }, { "time": "05:00", "on": false }] }),
-        ),
+        call_tool(3, "create_label", json!({ "name": "razor" })),
     )
     .await;
     let (label, error) = tool_result(&reply);
     assert!(!error, "{label}");
-    assert_eq!(
-        label["schedule"][1],
-        json!({ "time": "05:00", "on": false })
-    );
+    assert_eq!(label["name"], "razor");
     let (_, reply) = mcp(
         &client,
         &base,
@@ -6332,7 +6358,9 @@ fn aircon_clock() -> i64 {
 
 fn aircon_home(addr: SocketAddr, path: &std::path::Path) -> (home_link::Home, Router) {
     let db = home_link::open_db(path.to_str().unwrap()).unwrap();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(aircon_clock);
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_clock(aircon_clock)
+        .with_config(aircon_config());
     let app = home.router();
     (home, app)
 }
@@ -6751,6 +6779,7 @@ async fn each_aircon_run_is_logged_on_one_line_without_the_address() {
     let (db, sql) = ledger();
     let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
         .with_clock(|| NIGHT)
+        .with_config(aircon_config())
         .with_outside(home_link::Outside {
             gsi_url: format!("http://{outside_addr}/gsi"),
             open_meteo_url: format!("http://{outside_addr}/meteo"),
@@ -6830,7 +6859,9 @@ async fn each_aircon_run_is_logged_on_one_line_without_the_address() {
 async fn an_aircon_switches_alone_and_under_its_labels_as_a_plug_does() {
     let (addr, commands, _) = fake_light_server(aircon_nodes(), Fake::default()).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(|| NIGHT);
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_clock(|| NIGHT)
+        .with_config(lights_config());
     let app = home.router();
     let aircon = add_device(
         &app,
@@ -6879,7 +6910,6 @@ async fn an_aircon_switches_alone_and_under_its_labels_as_a_plug_does() {
         let (status, body) = call(&app, "POST", &format!("/api/lights/{op}"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    enable(&app).await;
     home.adjust(NIGHT, "scheduled").await;
     assert_eq!(aircon_writes(&commands), ["On", "Off"]);
     let touched: Vec<_> = sent(&commands)
@@ -7122,6 +7152,7 @@ async fn the_aircon_runs_record_the_outside_of_the_registered_address() {
         Some(format!("ws://{addr}/ws")),
     )
     .with_clock(outside_clock)
+    .with_config(aircon_config())
     .with_outside(outside);
     let app = home.router();
     let sql = home_link::open_db(path.to_str().unwrap()).unwrap();
@@ -7440,6 +7471,9 @@ async fn a_matter_server_that_never_answers_the_upgrade_holds_up_no_request_or_l
         Some(format!("ws://{hung}/ws")),
     )
     .with_clock(night)
+    .with_config(config_from_yaml(
+        "aircon:\n  default:\n    cool_above: 25\n    cool_to: 25\nschedules:\n  - at: \"23:00\"\n    on: room\n",
+    ))
     .with_schedule_retry(Duration::from_millis(10));
     let app = home.router();
     let light = insert_device(&sql, "Tapo", TAPO, "読書灯");
@@ -7458,12 +7492,6 @@ async fn a_matter_server_that_never_answers_the_upgrade_holds_up_no_request_or_l
         )
         .unwrap();
     }
-    // 23:00 in Tokyo, NIGHT's minute.
-    sql.execute(
-        "INSERT INTO label_schedules (label_id, minute, \"on\") VALUES (?1, 1380, 1)",
-        [room["id"].as_i64().unwrap()],
-    )
-    .unwrap();
     home.record_meter(HOT, NIGHT);
 
     for (method, uri, body, limit) in [
@@ -7517,7 +7545,9 @@ async fn a_matter_server_that_stops_answering_after_the_nodes_holds_up_no_device
     // Each request reads the nodes on one connection, then opens another to act.
     let hung = hanging(Some(behind), |n| n % 2 == 0).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{hung}/ws"))).with_clock(night);
+    let home = home_link::Home::new(db, Some(format!("ws://{hung}/ws")))
+        .with_clock(night)
+        .with_config(aircon_config());
     let app = home.router();
     let plug = insert_device(&sql, "Plugco", "plug-a", "プラグ");
     let bulb = insert_device(&sql, "Tapo", "bulb-w", "電球");
@@ -7747,7 +7777,6 @@ async fn light_requests_answer_within_their_budget_however_slow_the_server() {
     let slow = fake.slow_ms.clone();
     let (addr, _, _) = fake_light_server(tuning_nodes(), fake).await;
     let (_, app, _) = auto_home(addr, Some(night)).await;
-    enable(&app).await;
     // Every reply just within each step's own limit.
     slow.store(2900, Ordering::Relaxed);
 
@@ -7860,10 +7889,6 @@ async fn fake_hook(status: StatusCode) -> (String, Arc<Mutex<Vec<(String, String
     (format!("http://{addr}"), received)
 }
 
-async fn put_scenes(app: &Router, yaml: &str) -> (StatusCode, Value) {
-    call(app, "PUT", "/api/scenes", Some(json!({ "yaml": yaml }))).await
-}
-
 /// Runs the routine `name`, percent-encoded as a client sends it.
 async fn run_scene(app: &Router, name: &str, body: Option<Value>) -> (StatusCode, Value) {
     let path = name.bytes().fold(String::new(), |mut path, byte| {
@@ -7884,26 +7909,37 @@ fn step_results(body: &Value) -> Vec<(&str, &str)> {
 }
 
 #[tokio::test]
-async fn scenes_are_written_in_yaml_read_back_and_checked() {
+async fn scenes_default_empty_and_load_from_yaml_config_with_reload() {
     let app = app();
     let (status, view) = call(&app, "GET", "/api/scenes", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["yaml"], home_link::scene::DEFAULT);
+    assert_eq!(view["yaml"], "");
+    assert_eq!(view["scenes"], json!([]));
+    // PUT /api/scenes was retired in favour of the YAML config file.
     assert_eq!(
-        view["scenes"],
-        json!([
-            { "name": "おやすみ", "steps": ["door: lock"] },
-            { "name": "おはよう", "steps": [] },
-            { "name": "外出", "steps": ["door: lock"] },
-            { "name": "帰宅", "steps": ["near: 100", "door: unlock"] },
-        ])
+        call(&app, "PUT", "/api/scenes", Some(json!({ "yaml": "" })))
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    // Without a config file, reload reports 409 conflict.
+    let (status, err) = call(&app, "POST", "/api/reload", None).await;
+    assert_eq!(
+        (status, &err["error"]),
+        (StatusCode::CONFLICT, &json!("config_not_configured"))
     );
 
-    let yaml = "# 朝の分\nおはよう:\n  - on: room # 全部\n";
-    let (status, view) = put_scenes(&app, yaml).await;
-    assert_eq!(status, StatusCode::OK, "{view}");
-    let (_, read) = call(&app, "GET", "/api/scenes", None).await;
-    assert_eq!(read, view);
+    let scratch = Scratch::new("config-reload");
+    let config_path = scratch.path().join("home-link.yaml");
+    let yaml = "# 朝の分\nscenes:\n  おはよう:\n    - on: room # 全部\n";
+    std::fs::write(&config_path, yaml).unwrap();
+    let home = home_link::Home::new(home_link::open_db(":memory:").unwrap(), None)
+        .with_config_file(config_path.clone())
+        .expect("valid config file");
+    let app = home.router();
+
+    let (status, read) = call(&app, "GET", "/api/scenes", None).await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
         (&read["yaml"], &read["scenes"]),
         (
@@ -7911,27 +7947,33 @@ async fn scenes_are_written_in_yaml_read_back_and_checked() {
             &json!([{ "name": "おはよう", "steps": ["on: room"] }])
         )
     );
+    let (status, cfg) = call(&app, "GET", "/api/config", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cfg["configured"], true);
+    assert_eq!(cfg["yaml"], yaml);
 
-    // What cannot be read is refused with why, and the last document stays.
-    for (body, message) in [
-        (
-            json!({ "yaml": "おはよう:\n  - door: open" }),
-            "「おはよう」の1番目: door は lock か unlock です",
-        ),
-        (json!({ "yaml": 3 }), "yaml に操作を書いてください"),
-        (json!({}), "yaml に操作を書いてください"),
-    ] {
-        let (status, refused) = call(&app, "PUT", "/api/scenes", Some(body)).await;
-        assert_eq!(
-            (status, &refused["error"], &refused["message"]),
-            (
-                StatusCode::BAD_REQUEST,
-                &json!("invalid_scenes"),
-                &json!(message)
-            )
-        );
-    }
+    // Writing invalid YAML and reloading keeps the previous config intact.
+    std::fs::write(&config_path, "scenes:\n  おはよう:\n    - door: open\n").unwrap();
+    let (status, refused) = call(&app, "POST", "/api/reload", None).await;
+    assert_eq!(
+        (status, &refused["error"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_config"))
+    );
     assert_eq!(call(&app, "GET", "/api/scenes", None).await.1["yaml"], yaml);
+
+    // Valid edit reloads immediately.
+    let updated = "scenes:\n  おやすみ:\n    - door: lock\n";
+    std::fs::write(&config_path, updated).unwrap();
+    let (status, reloaded) = call(&app, "POST", "/api/reload", None).await;
+    assert_eq!(status, StatusCode::OK, "{reloaded}");
+    assert_eq!(
+        (&reloaded["reloaded"], &reloaded["scenes"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(
+        call(&app, "GET", "/api/scenes", None).await.1["scenes"],
+        json!([{ "name": "おやすみ", "steps": ["door: lock"] }])
+    );
 
     let (status, missing) = run_scene(&app, "帰宅", None).await;
     assert_eq!(
@@ -7948,9 +7990,25 @@ async fn a_scene_runs_its_steps_in_order_and_tells_how_each_went() {
     let (hook, hooked) = fake_hook(StatusCode::OK).await;
     let (refusing, _) = fake_hook(StatusCode::INTERNAL_SERVER_ERROR).await;
     let (db, sql) = ledger();
+    let yaml = format!(
+        "scenes:
+  外出:
+    - on: 居間
+    - off: 居間
+    - door: lock
+    - http: POST {hook}/todos/notify
+      body: {{ to: discord }}
+    - http: GET {hook}/plain
+    - on: 無い
+    - sleep: desk
+    - http: POST {refusing}/x
+    - http: POST http://127.0.0.1:1/x
+"
+    );
     let app = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
         .with_clock(|| 1_791_856_659)
         .with_sesame(sesame_config(&candy_house))
+        .with_config(config_from_yaml(&yaml))
         .router();
     let plug = add_device(
         &app,
@@ -7961,21 +8019,6 @@ async fn a_scene_runs_its_steps_in_order_and_tells_how_each_went() {
     let label = create_label(&app, json!({ "name": "居間" })).await;
     assert_eq!(assign(&app, &plug, &[&label]).await.0, StatusCode::OK);
 
-    let yaml = format!(
-        "外出:
-  - on: 居間
-  - off: 居間
-  - door: lock
-  - http: POST {hook}/todos/notify
-    body: {{ to: discord }}
-  - http: GET {hook}/plain
-  - on: 無い
-  - sleep: desk
-  - http: POST {refusing}/x
-  - http: POST http://127.0.0.1:1/x
-"
-    );
-    assert_eq!(put_scenes(&app, &yaml).await.0, StatusCode::OK);
     let (status, run) = run_scene(&app, "外出", None).await;
     assert_eq!(status, StatusCode::OK, "{run}");
     assert_eq!(
@@ -8044,14 +8087,14 @@ fn fix(north: f64, accuracy: f64, age_ms: u64) -> Value {
 async fn a_near_step_waits_for_a_registered_phone_near_the_pinned_home() {
     let (candy_house, unlocks) = fake_candy_house(StatusCode::OK).await;
     let (hook, hooked) = fake_hook(StatusCode::OK).await;
+    let yaml = format!(
+        "scenes:\n  帰宅:\n    - http: POST {hook}/before\n    - near: 100\n      wait: 20\n    - door: unlock\n    - http: POST {hook}/after\n"
+    );
     let app = home_link::Home::new(home_link::open_db(":memory:").unwrap(), None)
         .with_clock(|| 1_791_856_659)
         .with_sesame(sesame_config(&candy_house))
+        .with_config(config_from_yaml(&yaml))
         .router();
-    let yaml = format!(
-        "帰宅:\n  - http: POST {hook}/before\n  - near: 100\n    wait: 20\n  - door: unlock\n  - http: POST {hook}/after\n"
-    );
-    assert_eq!(put_scenes(&app, &yaml).await.0, StatusCode::OK);
     let phone = "3f2b6c1e-9a4d-4c55-8d1f-0e6a7b9c2d10";
     let waiting = |run: &Value| {
         (
@@ -8248,7 +8291,9 @@ async fn an_aircon_switched_off_is_left_off_until_it_is_switched_on() {
         .push(climate_sensor(88, "w100-1", true));
     let (addr, commands, _) = fake_light_server(nodes, Fake::default()).await;
     let (db, sql) = ledger();
-    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(|| NIGHT);
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_clock(|| NIGHT)
+        .with_config(aircon_config());
     let app = home.router();
     let aircon = add_device(
         &app,
@@ -8322,9 +8367,11 @@ async fn an_aircon_switched_off_is_left_off_until_it_is_switched_on() {
 }
 
 #[tokio::test]
-async fn mcp_reads_rewrites_and_runs_the_scenes() {
+async fn mcp_reads_and_runs_configured_scenes() {
     let (hook, hooked) = fake_hook(StatusCode::OK).await;
-    let home = home_link::Home::new(home_link::open_db(":memory:").unwrap(), None);
+    let yaml = format!("scenes:\n  おはよう:\n    - http: POST {hook}/todos\n");
+    let home = home_link::Home::new(home_link::open_db(":memory:").unwrap(), None)
+        .with_config(config_from_yaml(&yaml));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = home.router();
@@ -8347,23 +8394,8 @@ async fn mcp_reads_rewrites_and_runs_the_scenes() {
     };
 
     let (scenes, failed) = tool("get_scenes", json!({})).await;
-    assert_eq!(
-        (&scenes["yaml"], failed),
-        (&json!(home_link::scene::DEFAULT), false)
-    );
-    let yaml = format!("おはよう:\n  - http: POST {hook}/todos\n");
-    let (scenes, failed) = tool("set_scenes", json!({ "yaml": yaml })).await;
-    assert_eq!(
-        (&scenes["scenes"][0]["name"], failed),
-        (&json!("おはよう"), false),
-        "{scenes}"
-    );
-    let (refused, failed) = tool("set_scenes", json!({ "yaml": "おはよう: 3" })).await;
-    assert_eq!(
-        (&refused["error"], failed),
-        (&json!("invalid_scenes"), true)
-    );
-    assert_eq!(tool("get_scenes", json!({})).await.0["yaml"], yaml);
+    assert_eq!((&scenes["yaml"], failed), (&json!(yaml), false));
+    assert_eq!(scenes["scenes"][0]["name"], "おはよう");
 
     let (run, failed) = tool("run_scene", json!({ "name": "おはよう" })).await;
     assert_eq!((&run["status"], failed), (&json!("done"), false), "{run}");
@@ -8373,4 +8405,90 @@ async fn mcp_reads_rewrites_and_runs_the_scenes() {
         (&missing["error"], failed),
         (&json!("scene_not_found"), true)
     );
+}
+
+#[tokio::test]
+async fn aircon_is_disabled_by_default_and_respects_per_label_rules() {
+    let mut nodes = aircon_nodes();
+    nodes.as_array_mut().unwrap().extend([
+        json!({ "node_id": 41, "available": true, "attributes": {
+            "0/40/1": "Airco", "0/40/15": "ac-2", "0/40/3": "Room Air Conditioner",
+            "0/29/0": [{ "0": 22, "1": 1 }],
+            "1/29/0": [{ "0": 114, "1": 1 }], "1/6/0": false,
+            "1/513/28": 3, "1/513/17": 2600, "1/513/18": 2000, "1/514/0": 0,
+        }}),
+        climate_sensor(88, "w100-1", true),
+    ]);
+    let (addr, commands, _) = fake_light_server(nodes, Fake::default()).await;
+
+    let setup = |config: Option<std::path::PathBuf>| async move {
+        let (db, sql) = ledger();
+        let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(|| NIGHT);
+        let home = match config {
+            Some(path) => home.with_config_file(path).unwrap(),
+            None => home,
+        };
+        let app = home.router();
+        let ac1 = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": "Airco", "serial_number": "ac-1", "name": "寝室のエアコン" }),
+        )
+        .await;
+        let ac2 = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": "Airco", "serial_number": "ac-2", "name": "客室のエアコン" }),
+        )
+        .await;
+        let sensor = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": "Aqara", "serial_number": "w100-1", "name": "温湿度計" }),
+        )
+        .await;
+        let bedroom = create_label(&app, json!({ "name": "bedroom" })).await;
+        let guest = create_label(&app, json!({ "name": "guest" })).await;
+        assert_eq!(assign(&app, &ac1, &[&bedroom]).await.0, StatusCode::OK);
+        assert_eq!(assign(&app, &ac2, &[&guest]).await.0, StatusCode::OK);
+        assert_eq!(
+            assign(&app, &sensor, &[&bedroom, &guest]).await.0,
+            StatusCode::OK
+        );
+        (home, app)
+    };
+
+    // Without config, aircon automation is disabled and sends nothing.
+    let (home, app) = setup(None).await;
+    home.adjust_aircon(NIGHT).await;
+    assert!(aircon_writes(&commands).is_empty());
+    assert!(aircon_writes_to(&commands, 41).is_empty());
+    let (_, view) = call(&app, "GET", "/api/aircon", None).await;
+    assert_eq!(view["aircons"][0]["rule"], Value::Null);
+    assert_eq!(view["runs"][0]["result"], "disabled");
+
+    // With per-label rules: bedroom cools to 27℃, guest is explicitly disabled via {}.
+    let scratch = Scratch::new("aircon-rules");
+    let cfg_path = scratch.path().join("home-link.yaml");
+    std::fs::write(
+        &cfg_path,
+        r"
+aircon:
+  default:
+    cool_above: 25.0
+    cool_to: 25
+  bedroom:
+    cool_above: 27.0
+    cool_to: 27
+  guest: {}
+",
+    )
+    .unwrap();
+    let (home, app) = setup(Some(cfg_path)).await;
+    home.adjust_aircon(NIGHT).await;
+    assert_eq!(aircon_writes(&commands), cool(27, 2600));
+    assert!(aircon_writes_to(&commands, 41).is_empty());
+    let (_, view) = call(&app, "GET", "/api/aircon", None).await;
+    assert_eq!(view["aircons"][0]["rule"]["cool_to"], 27);
+    assert_eq!(view["aircons"][1]["rule"], Value::Null);
 }

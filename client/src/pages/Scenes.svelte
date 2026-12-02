@@ -13,10 +13,6 @@
   let phones = $state<Phone[]>([]);
   let pinned = $state(false);
   let pageState = $state<"loading" | "error" | "success">("loading");
-  // The document being edited; the saved one stays in `scenes` until it is saved.
-  let draft = $state("");
-  let saving = $state(false);
-  let yamlError = $state("");
   let running = $state<string | undefined>();
   let runs = $state<Record<string, SceneRun>>({});
   let error = $state("");
@@ -24,8 +20,6 @@
     { name: string; remove: () => Promise<void> } | undefined
   >();
   let controller: AbortController | undefined;
-
-  const dirty = $derived(scenes !== undefined && draft !== scenes.yaml);
 
   async function load() {
     controller?.abort();
@@ -37,8 +31,6 @@
         api.phones(signal),
         api.location(signal),
       ]);
-      // An edit under way is kept; the list follows what is saved.
-      if (!dirty) draft = nextScenes.yaml;
       scenes = nextScenes;
       phones = nextPhones;
       pinned = location.pin !== null;
@@ -70,20 +62,6 @@
       error = (e as Error).message;
     }
     running = undefined;
-  }
-
-  async function save() {
-    saving = true;
-    yamlError = "";
-    try {
-      scenes = await api.saveScenes(draft);
-      draft = scenes.yaml;
-      // The results were of the steps as they were.
-      runs = {};
-    } catch (e) {
-      yamlError = (e as Error).message;
-    }
-    saving = false;
   }
 
   function removePhone(phone: Phone) {
@@ -172,29 +150,12 @@
       </ul>
     {/if}
 
-    <details class="definition">
-      <summary>定義</summary>
-      <textarea
-        aria-label="操作の定義（YAML）"
-        spellcheck="false"
-        autocapitalize="off"
-        rows={draft.split("\n").length + 1}
-        bind:value={draft}
-        aria-invalid={yamlError ? "true" : undefined}
-        aria-describedby={yamlError ? "scenes-yaml-error" : undefined}
-      ></textarea>
-      {#if yamlError}<p class="field-error" id="scenes-yaml-error" role="alert">
-          {yamlError}
-        </p>{/if}
-      <div class="save">
-        <button
-          class="btn btn-primary"
-          type="button"
-          disabled={!dirty || saving}
-          onclick={() => void save()}>保存</button
-        >
-      </div>
-    </details>
+    {#if scenes.yaml.trim().length > 0}
+      <details class="definition">
+        <summary>設定ファイル</summary>
+        <pre class="yaml"><code>{scenes.yaml}</code></pre>
+      </details>
+    {/if}
 
     <h2>電話</h2>
     {#if phones.length === 0}
@@ -311,9 +272,8 @@
       color: var(--c-muted)
       font-size: var(--fs-sm)
 
-  textarea
-    display: block
-    width: 100%
+  .yaml
+    margin: 0
     padding: var(--sp-2)
     border: 1px solid var(--c-border)
     border-radius: var(--radius-sm)
@@ -322,20 +282,8 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace
     font-size: var(--fs-sm)
     line-height: 1.6
+    white-space: pre-wrap
     overflow-wrap: anywhere
-    resize: none
-    field-sizing: content
-
-    &:focus
-      border-color: var(--c-accent)
-
-    &[aria-invalid="true"]
-      border-color: var(--c-danger)
-
-  .save
-    display: flex
-    justify-content: flex-end
-    margin-top: var(--sp-2)
 
   h2
     margin: var(--sp-5) 0 var(--sp-2)

@@ -7,11 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SceneRun } from "../lib/admin";
 import {
   cleanup,
-  fill,
   fireEvent,
   home,
   open,
-  refused,
   screen,
   texts,
   title,
@@ -204,11 +202,11 @@ describe("the routines", () => {
     expect(texts(".steps-done .why", card("帰宅"))).toEqual([
       "接続できませんでした",
     ]);
-    await fireEvent.click(screen.getByText("定義"));
-    expect(
-      (screen.getByLabelText("操作の定義（YAML）") as HTMLTextAreaElement)
-        .value,
-    ).toBe(YAML);
+    await fireEvent.click(screen.getByText("設定ファイル"));
+    expect(document.querySelector("details.definition pre")?.textContent).toBe(
+      YAML,
+    );
+    expect(document.querySelector("textarea")).toBeNull();
   });
 
   it("with nothing set up the screen says so at each place", async () => {
@@ -224,61 +222,18 @@ describe("the routines", () => {
     });
     await opened();
     expect(screen.getByText("操作がありません")).toBeTruthy();
+    expect(document.querySelector("details.definition")).toBeNull();
     expect(screen.getAllByText("未登録（アプリで登録）")).toHaveLength(2);
     expect(document.querySelectorAll("li.card")).toHaveLength(0);
   });
 
-  it("the routines are rewritten in YAML, and one that does not read is refused with why", async () => {
-    const { desk, state } = furnished();
-    const next = `# 朝\nおはよう:\n  - on: ${LABEL}\n`;
-    desk.answer("PUT /api/scenes", (body) => {
-      if (body.yaml !== next)
-        return refused(400, "「おはよう」の1番目: door は lock か unlock です");
-      state.yaml = next;
-      state.scenes = [SCENES[1]];
-      return state;
-    });
+  it("opens from the menu and reveals a successful run's steps", async () => {
+    furnished();
     open("/");
     await viaMenu("操作");
     expect(title()).toBe("操作");
-    await fireEvent.click(await screen.findByText("定義"));
-    const yaml = screen.getByLabelText(
-      "操作の定義（YAML）",
-    ) as HTMLTextAreaElement;
-    const save = screen.getByRole("button", {
-      name: "保存",
-    }) as HTMLButtonElement;
-    await waitFor(() => expect(yaml.value).toBe(YAML));
-    expect(save.disabled).toBe(true);
-
-    await fill(yaml, "おはよう:\n  - door: open\n");
-    await fireEvent.click(save);
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent?.trim()).toBe(
-        "「おはよう」の1番目: door は lock か unlock です",
-      ),
-    );
-    expect(yaml.getAttribute("aria-invalid")).toBe("true");
-    // The routines stay as they were saved, and so does what was typed.
-    expect(screen.getAllByRole("button", { name: /を実行$/ })).toHaveLength(4);
-    expect(yaml.value).toBe("おはよう:\n  - door: open\n");
-
-    await fill(yaml, next);
-    await fireEvent.click(save);
-    await waitFor(() =>
-      expect(screen.getAllByRole("button", { name: /を実行$/ })).toHaveLength(
-        1,
-      ),
-    );
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(save.disabled).toBe(true);
-    expect(desk.sent("PUT /api/scenes")).toEqual([
-      { yaml: "おはよう:\n  - door: open\n" },
-      { yaml: next },
-    ]);
-
     await fireEvent.click(
-      screen.getByRole("button", { name: "おはようを実行" }),
+      await screen.findByRole("button", { name: "おはようを実行" }),
     );
     await waitFor(() =>
       expect(texts(".told", card("おはよう"))).toEqual(["完了"]),

@@ -1,3 +1,6 @@
+#[path = "support/scratch.rs"]
+mod scratch;
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -5,6 +8,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use scratch::Scratch;
 
 struct Server(Child);
 
@@ -148,4 +153,108 @@ fn startup_tells_the_meter_is_set_without_its_address() {
         logs.push('\n');
     }
     assert!(!logs.to_uppercase().contains("AA:BB:CC:DD:EE:01"), "{logs}");
+}
+
+#[test]
+fn version_and_check_cli_flags_work_without_starting_server() {
+    let version = command().arg("--version").output().unwrap();
+    assert!(version.status.success(), "{version:?}");
+    let out = String::from_utf8_lossy(&version.stdout);
+    assert_eq!(
+        out.trim(),
+        format!("home-link {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let scratch = Scratch::new("cli-check");
+    let valid = scratch.path().join("valid.yaml");
+    std::fs::write(
+        &valid,
+        "aircon:\n  default:\n    cool_above: 25\n    cool_to: 25\n",
+    )
+    .unwrap();
+    let ok = command().arg("--check").arg(&valid).output().unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let invalid = scratch.path().join("invalid.yaml");
+    std::fs::write(&invalid, "unknown_key: 1\n").unwrap();
+    let bad = command().arg("--check").arg(&invalid).output().unwrap();
+    assert!(!bad.status.success(), "invalid config must fail --check");
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("unknown_key"), "{err}");
+
+    let missing = command()
+        .arg("--check")
+        .arg(scratch.path().join("does-not-exist.yaml"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "missing file must fail --check");
+}
+
+#[cfg(unix)]
+#[test]
+fn positional_config_file_loads_and_reloads_on_sighup() {
+    let scratch = Scratch::new("sighup");
+    let cfg_path = scratch.path().join("home-link.yaml");
+    std::fs::write(&cfg_path, "scenes:\n  朝:\n    - door: unlock\n").unwrap();
+
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    drop(reservation);
+
+    let mut server = Server(
+        command()
+            .env("PORT", address.port().to_string())
+            .arg(&cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let get_scenes = || -> Option<String> {
+        let mut stream = TcpStream::connect(address).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        stream
+            .write_all(b"GET /api/scenes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .ok()?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).ok()?;
+        Some(response)
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial = loop {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "server exited early"
+        );
+        if let Some(body) = get_scenes() {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "server did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(initial.contains("朝"), "{initial}");
+
+    std::fs::write(&cfg_path, "scenes:\n  夜:\n    - door: lock\n").unwrap();
+    let hup = Command::new("kill")
+        .args(["-HUP", &server.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(hup.success(), "kill -HUP failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(body) = get_scenes()
+            && body.contains("夜")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "SIGHUP did not reload config");
+        thread::sleep(Duration::from_millis(50));
+    }
 }

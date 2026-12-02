@@ -116,7 +116,6 @@ async fn call(api: Router, params: &Value) -> Result<Value, (i64, &'static str)>
         "sleep_pc" => ("POST", format!("/api/pcs/{}/sleep", name_in_path()?), None),
         "wake_pc" => ("POST", format!("/api/pcs/{}/wake", name_in_path()?), None),
         "get_scenes" => ("GET", "/api/scenes".to_owned(), None),
-        "set_scenes" => ("PUT", "/api/scenes".to_owned(), Some(rest())),
         "run_scene" => ("POST", format!("/api/scenes/{}/run", name_in_path()?), None),
         _ => return Err((-32602, "unknown tool")),
     };
@@ -153,10 +152,6 @@ fn tools() -> Value {
             "description": "ONの間に固定する明るさ（254が100%）。override_kelvinと両方を指定し、nullで外す" },
         "override_kelvin": { "type": ["integer", "null"], "minimum": 1000, "maximum": 10000,
             "description": "ONの間に固定する色温度（K）" },
-        "schedule": { "type": "array", "description": "毎日の切り替え（Asia/Tokyo）。送ると置き換え、[]で消す",
-            "items": { "type": "object", "required": ["time", "on"], "properties": {
-                "time": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
-                "on": { "type": "boolean" } } } },
     });
     let mut update = traits.clone();
     update["id"] = id.clone();
@@ -186,7 +181,7 @@ fn tools() -> Value {
         ),
         named(
             "update_label",
-            json!({ "description": "labelの名前・性質・スケジュールのうち、送った項目だけを変える",
+            json!({ "description": "labelの名前・性質のうち、送った項目だけを変える",
             "inputSchema": { "type": "object", "required": ["id"], "properties": update } })
         ),
         named(
@@ -225,14 +220,8 @@ fn tools() -> Value {
         named("wake_pc", by_name("PCをスリープから戻す")),
         named(
             "get_scenes",
-            json!({ "description": "操作（おやすみ・おはよう・外出・帰宅など）の定義。yamlが書かれたままの文書、scenesが名前と各ステップ",
+            json!({ "description": "設定ファイルに書かれた操作（おやすみ・おはよう・外出・帰宅など）の定義。yamlが設定ファイルの文書、scenesが名前と各ステップ",
             "inputSchema": { "type": "object", "properties": {} } })
-        ),
-        named(
-            "set_scenes",
-            json!({ "description": "操作の定義をyamlの文書ごと置き換える。書き方は get_scenes の yaml の冒頭のコメントにある。読めない文書は理由を返して前のまま",
-            "inputSchema": { "type": "object", "required": ["yaml"], "properties": {
-                "yaml": { "type": "string", "description": "操作の名前ごとに、上から順に実行するステップを並べたYAML" } } } })
         ),
         named(
             "run_scene",

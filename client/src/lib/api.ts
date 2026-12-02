@@ -97,9 +97,20 @@ export interface Aircon {
   location: Place;
 }
 
+export interface AirconRule {
+  cool_above: number | null;
+  cool_to: number | null;
+  stop_below: number | null;
+  heat_below: number | null;
+  heat_to: number | null;
+  heat_until: number | null;
+}
+
 export interface AirconUnit extends AirconDevice {
   id: number;
   name: string;
+  /** The active automation rule from the YAML config, or `null` when disabled. */
+  rule?: AirconRule | null;
   /** The sensor driving it: on, under one of its labels; the SwitchBot meter has no id. */
   sensor: { id: number | null; name: string } | null;
   reading: Pick<Climate, "temperature" | "humidity"> | null;
@@ -189,10 +200,8 @@ export const api = {
     request<Label[]>("GET", "/api/labels", undefined, signal),
   createLabel: (name: string) =>
     request<Label>("POST", "/api/labels", { name }),
-  updateLabel: (
-    id: number,
-    patch: Partial<LabelTraits & { name: string; schedule: Switch[] }>,
-  ) => request<Label>("PATCH", `/api/labels/${id}`, patch),
+  updateLabel: (id: number, patch: Partial<LabelTraits & { name: string }>) =>
+    request<Label>("PATCH", `/api/labels/${id}`, patch),
   deleteLabel: (id: number) => request<null>("DELETE", `/api/labels/${id}`),
   meter: (signal?: AbortSignal) =>
     request<Meter>("GET", "/api/meter", undefined, signal),
@@ -208,7 +217,6 @@ export const api = {
   clearPin: () => request<Location>("PUT", "/api/location", { pin: null }),
   scenes: (signal?: AbortSignal) =>
     request<Scenes>("GET", "/api/scenes", undefined, signal),
-  saveScenes: (yaml: string) => request<Scenes>("PUT", "/api/scenes", { yaml }),
   runScene: (name: string) =>
     request<SceneRun>("POST", `/api/scenes/${encodeURIComponent(name)}/run`),
   phones: (signal?: AbortSignal) =>

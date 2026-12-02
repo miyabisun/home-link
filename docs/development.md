@@ -33,8 +33,8 @@ scripts/smoke.sh
 python3 -B bin/test_browser.py
 ```
 
-`scripts/smoke.sh` は、ビルドした `target/debug/home-link` を一時ディレクトリへ写して起動し、
-`/healthz`・`/api/health`（`Cargo.toml` の版）・labelの作成・404・組み込んだ画面とJSが返ることをHTTPで確かめます。
+`scripts/smoke.sh` は、ビルドした `target/debug/home-link` を一時ディレクトリへ写して、`--version`・`--check`（正常と不正）を確かめた上で設定ファイル付きで起動し、
+`/healthz`・`/api/health`（`Cargo.toml` の版）・`/api/config`・labelの作成・404・組み込んだ画面とJSが返ることをHTTPで確かめます。
 
 `tests/api.rs` はメモリ上のSQLiteでAPIの要求と応答を検証します。
 照明の接続の見張りは、判断（いつ切れたと数え、つなぎ直し、何がuserの操作を要するか）を `src/watch.rs` の副作用の無い `Watch::step` と `Watch::attention` に分け、
@@ -100,14 +100,12 @@ fail-safeの後に元のWi-Fiで応答する場合・応答が無い場合を検
 `src/meter.rs` はSwitchBot CO2センサーの広告（サービスデータ `fd3d` とメーカーデータ）の読み取り、
 受けた値を5分で古いとする扱い、機器の登録の間に受信を止めてBluetoothを譲る判断と、そのテストを持ちます。
 BlueZのD-Busから受ける部分はテストしません。実際のセンサーとアダプタで、受信・登録の間の停止と再開を確かめます。
-`src/aircon.rs` は、エアコンへ送る状態を決める処理と、書き込む順を持ちます。
-送る状態は、温度計の温度・湿度、外気温、前に送った状態と覚えている値（補正・送った時刻・30分の室温・送った後の確かめ）から、
-切か、冷房・暖房・除湿と設定温度のどれかに決めます。判断は副作用の無い関数で、時刻を10分ずつ進める列のテストで確かめます
-（外気温ごとの入り切り、補正、30分の間隔、夜、送り直し、外気温が無いとき）。
-書き込む順は、2つの設定温度を離したまま動かし、運転モード・風量・Onの順に続けます。
+`src/config.rs` は統一YAML設定ファイル（`aircon`・`lights`・`schedules`・`scenes`）の読み込みと検査を持ち、単体テストで正常・空設定・不正キーや範囲外値の拒否を確かめます。
+`src/aircon.rs` は、設定ファイルのルールと室温・現在の運転状態から送る命令を決める純粋関数（`decide`・`rule_for`）と、書き込む順（`steps`）を持ちます。
 `src/outside.rs` は、国土地理院の住所検索とOpen-Meteoの応答の読み取りを、実際の応答の例でテストします。
 エアコンのテストは、同じmockに `write_attribute` を受けさせ、Room Air Conditioner（0x0072）のnodeを置いて次を検証します。
 
+- 設定が無いときは自動運転が無効（`disabled`）で何も送らないこと、labelごとのルールと `{}` での無効化が効くこと
 - 種類と状態を読めること
 - 温度計の値に応じた書き込みが、endpoint 1のThermostat・Fan Control・On/Offに届くこと
 - エアコンが2台あるとき、それぞれ同じlabelの温湿度計（台帳の温湿度計か、`Home::record_meter` で値を入れたSwitchBotの温度計）の室温で動き、他のエアコンへ届かないこと。SwitchBotの温度計の切・古い値では送らないこと
@@ -115,11 +113,10 @@ BlueZのD-Busから受ける部分はテストしません。実際のセンサ�
 - OFFが自動調整より優先し、再起動をまたいで保たれること。ONで入り、自動調整が再開すること
 - labelの操作、照明の全部オン・全部オフ、自動調整、機器の入り切りがエアコンに届かないこと
 - 国土地理院とOpen-Meteoの代わりをループバックに立て（`Home::with_outside`）、住所の登録・見つからない・届かない、
-  登録した座標での外気温の取得とUser-Agent、外気温30℃で24.5℃でも暖房にしないこと、外気温が取れないときの室温だけの判断、
-  14日分の記録の読み出し、照明の日の出・日の入りが登録した座標になること
+  登録した座標での外気温の取得とUser-Agent、14日分の記録の読み出し、照明の日の出・日の入りが登録した座標になること
 - 0.1.47（`user_version` 10）のDBを開くと、変えてあった照明の座標が家の位置へ移ること
 
-`src/schedule.rs` は自動調整の目標値（日の出・日の入り、朝・昼・夕・夜の境界と線形の補間、範囲への丸め）、
+`src/schedule.rs` は自動調整の目標値（キーフレームの時系列補間・`hold`・日の出と日の入りのクランプ、範囲への丸め）、
 照明ごとに送るか・送らない理由（前回と同じ値を含む）、1台に付いたlabelから上書き・自動調整・対象外を決める規則、
 スケジュールの時刻の読み取りを決める純粋な処理と、そのテストを持ちます。
 自動調整のテストは、同じmockに `read_attribute` と明るさ・色温度の命令を受けさせ、自動調光連動のlabelの点いている照明だけに書き込むこと、
@@ -150,8 +147,8 @@ npm --prefix client test
 npm --prefix client run lint:design
 ```
 
-`client/src/lib/admin.ts` は、入力の検査（名前の長さ、固定の明るさ・色温度、スケジュールの時刻）と、
-表示の組み立て（名前の無い機器の呼び名、状態、labelの要約、明るさの%と254段階の変換、入り切りの結果）を持ち、
+`client/src/lib/admin.ts` は、入力の検査（名前の長さ、固定の明るさ・色温度）と、
+表示の組み立て（名前の無い機器の呼び名、状態、labelの要約、スケジュール表示、明るさの%と254段階の変換、入り切りの結果）を持ち、
 `admin.test.ts` で単体テストします。
 
 画面の試験は2つの層に分けます。
@@ -159,8 +156,8 @@ npm --prefix client run lint:design
 - jsdomの層（`client/src/pages/page.*.test.ts`、`npm --prefix client test`）: 画面全体（`App.svelte`）をjsdomで描き、
   APIの応答は試験の中の代役（`client/src/testing/home.ts` が `fetch` を差し替える）が返します。
   代役はサーバーの規則を持たず、各試験が応答を決め、画面が送った要求を読み返します。
-  文言・表示の出し分け・入力の誤り・確認の窓・押した後に送る要求（機器の名前・label・無視・削除、labelの作成・名前・調光・固定の値・スケジュール・機器・削除・入り切り、
-  エアコンのモードと入り切り、住所の登録、温度計の名前と自動運転、照明の登録の削除、PCのスリープと復帰、操作のYAMLの保存と実行、電話と自宅の位置の削除）を確かめます。
+  文言・表示の出し分け・入力の誤り・確認の窓・押した後に送る要求（機器の名前・label・無視・削除、labelの作成・名前・調光・固定の値・設定済みスケジュール表示・機器・削除・入り切り、
+  エアコンのモードと入り切り、住所の登録、温度計の名前と自動運転、照明の登録の削除、PCのスリープと復帰、操作の実行と設定ファイル表示、電話と自宅の位置の削除）を確かめます。
   サーバーが要求をDBへ入れることは `tests/api.rs`・`tests/pc.rs` が確かめます。
 - engineの層（`tests/page.rs`、`cargo test --locked` に含まれる）: ビルドしたhome-linkを一時ディレクトリの新しいDBで、
   ChromeDriverとChrome for Testingの `chrome-headless-shell` を1つずつ、どれもOSが選ぶ空きのportで起こし、
@@ -177,13 +174,6 @@ engineの層は組み込んだ画面を使うので、画面を変えたら先�
 ```sh
 npm --prefix client run build
 cargo test --locked --test page
-```
-
-コンテナは次のように作成し、確認できます。
-
-```sh
-docker build -t home-link .
-docker run --rm -p 127.0.0.1:3000:3000 home-link
 ```
 
 ## Androidアプリ
@@ -361,14 +351,4 @@ adb -s DEVICE_SERIAL shell am start -n dev.miyabisun.homelink/.MainActivity
 ## リリース
 
 `v` で始まるSemVerのタグをpushすると、`.github/workflows/release.yml` がタグと `Cargo.toml` の版の一致を確認します。
-その後、`ghcr.io/miyabisun/home-link:<版>` と `latest` を公開し、GitHub Releaseを作成します。
-
-APKはCIでは作りません。署名鍵をリポジトリやCIへ置かないためです。
-同じタグのソースから検証済みのdebug APKを作り、次の3つをそのGitHub Releaseへ追加します。
-
-- `home-link-vX.Y.Z.apk`
-- `SHA256SUMS`
-- `release-info.json`（ソースのcommit、APKのSHA-256、署名証明書のSHA-256）
-
-アプリの `versionName` と `versionCode` は、`android/app/build.gradle.kts` が `Cargo.toml` の版から作ります。
-`versionCode` は 主×1000000＋副×1000＋patch です。リリースで書き換えるのは `Cargo.toml` だけです。
+その後、Webの管理画面（`client/dist`）を組み込んだLinux x86_64のバイナリをビルドし、`home-link-linux-x86_64` と `home-link-linux-x86_64.sha256` をGitHub Releaseへ添付します。

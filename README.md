@@ -2,15 +2,16 @@
 
 住まいの機器を、名前とlabelで記録するサービスです。
 照明とスマートプラグにlabel（「ambient」「work」など）を付け、labelごとにON・OFF・切り替え、
-明るさと色温度の自動調整への連動、ONの間の明るさの固定、毎日の時刻でのON・OFFを設定できます。
-機器とlabelの管理（名前の変更、labelの作成と割り当て、自動調光連動・固定の値・スケジュールの設定、台帳からの削除）は、
+明るさと色温度の自動調整への連動、ONの間の明るさの固定ができます。
+エアコンの自動運転・明るさと色温度の自動調整・毎日の時刻でのON/OFF・複数ステップの操作は、1つのYAML設定ファイルで定義します。
+機器とlabelの管理（名前の変更、labelの作成と割り当て、自動調光連動・固定の値、台帳からの削除）は、
 home-linkのサーバーが出すWebの管理画面で行います。labelの操作と設定は、APIのほかMCP（AIエージェント向けの道具）からも行えます。
 スマートプラグなど照明以外のMatterの機器は、1台ずつ入り切りもできます。
 SwitchBot CO2センサー（温湿度計）の温度・湿度・CO2を、サーバーのBluetoothで受けて画面とAPIで示します。
 Matterの温湿度計（Aqara Climate Sensor W100など）は台帳に入れると、温度・湿度・電池を画面とAPIで示します。
-Matterのエアコン（Room Air Conditioner）へは、同じlabelの温湿度計（台帳の温湿度計か、SwitchBotの温度計）の室温から、home-linkが運転モードと設定温度を送ります。
+Matterのエアコン（Room Air Conditioner）へは、同じlabelの温湿度計（台帳の温湿度計か、SwitchBotの温度計）の室温と設定ファイルの条件から、home-linkが運転モードと設定温度を送ります。
 長く家を空けるときは、ホーム画面のボタンで切り、帰る前に入れ直せます。
-「おやすみ」「おはよう」「外出」「帰宅」のような操作は、labelの入り切り・玄関の施錠と解錠・PCのスリープ・HTTPの要求を順に並べたYAMLで書き、ホーム画面のボタン・管理画面・API・MCPから実行できます（下の「[操作](#操作)」）。
+「おやすみ」「おはよう」「外出」「帰宅」のような操作は、labelの入り切り・玄関の施錠と解錠・PCのスリープ・HTTPの要求を順に並べて設定ファイルに書き、ホーム画面のボタン・管理画面・API・MCPから実行できます（下の「[操作](#操作)」）。
 「帰宅」は、登録した電話が自宅の近くに着くのを待ってから解錠する、という書き方ができます。
 PCは、自分からhome-linkへWebSocketでつないでおくと、home-linkの画面・API・MCPからスリープと復帰の命令を受けられます（下の「PC」）。
 玄関のSESAME 5なども、ホーム画面のボタン1つで家の外から解錠・施錠できます（CANDY HOUSEのWeb API経由）。
@@ -52,11 +53,16 @@ matterjs-serverへは登録と差し替えのときだけ渡します。終わ�
 ## サーバーの起動
 
 [リリース](https://github.com/miyabisun/home-link/releases/latest)ごとに、
-コンテナイメージ `ghcr.io/miyabisun/home-link` を公開しています。
-データベースはコンテナ内の `/data` に置かれるので、ボリュームを割り当てます。
+Linux（x86_64）の単一バイナリ `home-link-linux-x86_64` とチェックサム `home-link-linux-x86_64.sha256` を公開しています。
 
 ```sh
-docker run -d --name home-link -p 5011:3000 -v home-link-data:/data ghcr.io/miyabisun/home-link:latest
+curl -fsSLO https://github.com/miyabisun/home-link/releases/latest/download/home-link-linux-x86_64
+curl -fsSLO https://github.com/miyabisun/home-link/releases/latest/download/home-link-linux-x86_64.sha256
+sha256sum -c home-link-linux-x86_64.sha256
+chmod +x home-link-linux-x86_64
+
+./home-link-linux-x86_64 --check ./home-link.yaml
+PORT=5011 DATABASE_PATH=./home-link.db ./home-link-linux-x86_64 ./home-link.yaml
 curl http://127.0.0.1:5011/healthz
 ```
 
@@ -64,15 +70,23 @@ curl http://127.0.0.1:5011/healthz
 2行目からは、ずっと動かす処理（照明の見張り・10分ごとの調整・1分ごとのlabelの予定、温度計の受信）が1行ずつ、
 `every_minute running restarts=0` の形で続きます。処理が異常終了（panic）したときは、1秒後に起こし直してログに `task panicked` を残し、
 `restarts` と最後の時刻 `last_panic` で示します。処理が終わってしまったときは、1行目が `stopped` になり503を返します。
-イメージは uid 10001 で動きます。ボリュームの代わりにホストのディレクトリを割り当てる場合は、
-`--user` で実行ユーザーを指定し、そのユーザーが書き込めるディレクトリを使ってください。
+
+主なオプションは次のとおりです。
+
+- `home-link <config.yaml>`: 指定したYAML設定ファイルを読み込んで起動します（`CONFIG_PATH` 環境変数でも指定できます。引数が優先されます）。設定ファイルを渡さないときは、自動運転・自動調光・スケジュール・操作がすべて無効（空）で起動します。
+- `home-link --check <config.yaml>`: 設定ファイルの構文と内容を検査して終了します（問題がなければ終了コード0）。
+- `home-link --version`: 版を表示して終了します。
+
+設定ファイルを書き換えた後は、`SIGHUP`（`kill -HUP <pid>` または `systemctl --user reload home-link`）か `POST /api/reload` で再起動せずに読み直せます。
+読めないYAMLや範囲外の値があるときはエラーを残し、前の設定のまま動き続けます。
 
 | 環境変数 | 既定値 | 内容 |
 | --- | --- | --- |
 | `PORT` | `3000` | 待ち受けるTCPポート。1〜65535の10進数で、不正な値では起動しません。 |
-| `DATABASE_PATH` | `home-link.db`（コンテナでは `/data/home-link.db`） | SQLiteデータベースのファイル。無ければ作成します。 |
+| `DATABASE_PATH` | `home-link.db` | SQLiteデータベースのファイル。無ければ作成します。 |
+| `CONFIG_PATH` | なし | 起動時に読むYAML設定ファイルのパス。コマンド引数でパスを渡した場合は引数が優先されます。 |
 | `LOG_LEVEL` | `info` | `off`・`error`・`warn`・`info`・`debug`・`trace` のいずれか。 |
-| `MATTER_SERVER_URL` | なし | matterjs-serverのWebSocket API（例: `ws://192.0.2.10:5580/ws`）。未設定なら状態API・照明API・機器のBluetooth登録は503を返します。 |
+| `MATTER_SERVER_URL` | なし | matterjs-serverのWebSocket API（例: `ws://127.0.0.1:5580/ws`）。未設定なら状態API・照明API・機器のBluetooth登録は503を返します。 |
 | `SESAME_API_KEY` | なし | CANDY HOUSEのWeb APIのAPIキー（[CANDY HOUSEのパートナー向けページ](https://partners.candyhouse.co/)で発行）。 |
 | `SESAME_UUID` | なし | 解錠するSESAMEのUUID（SESAMEアプリの機器の画面にあります）。 |
 | `SESAME_SECRET_KEY` | なし | SESAMEの秘密鍵（32桁の16進数）。SESAMEアプリで共有する鍵のQRコードを上のページで読み取ると得られます。 |
@@ -86,14 +100,8 @@ curl http://127.0.0.1:5011/healthz
 SESAMEはWi-Fiモジュールでインターネットにつながっている必要があります。
 CANDY HOUSE・国土地理院・Open-Meteoへの要求は、どれも最新の安定版ChromeのUser-Agentで送り、10秒で打ち切ります。
 
-温度計は、センサーが流し続けるBluetoothの広告を、接続せずにホストのBlueZ（システムのD-Bus）から受けます。
-コンテナにはホストのD-Busのsocketを渡します。BluetoothのアダプタはBlueZが扱い、コンテナへ渡す必要はありません。
-
-```sh
-docker run -d --name home-link -p 5011:3000 -v home-link-data:/data \
-  -v /run/dbus/system_bus_socket:/run/dbus/system_bus_socket \
-  -e SWITCHBOT_METER_ADDRESS=AA:BB:CC:DD:EE:01 ghcr.io/miyabisun/home-link:latest
-```
+温度計は、センサーが流し続けるBluetoothの広告を、接続せずにホストのBlueZ（システムのD-Bus）から直接受けます。
+BluetoothのアダプタはBlueZが扱います。
 
 - 受けた値は5分間だけ今の値として扱い、それより古い値は返しません（受けた時刻は残します）。
 - アダプタが外れたり、BlueZやD-Busに届かなかったりしても、ほかの機能はそのまま動き、1分ごとに受信をやり直します。
@@ -102,6 +110,70 @@ docker run -d --name home-link -p 5011:3000 -v home-link-data:/data \
   登録が外れた照明をhome-linkが登録し直す間も、同じアダプタなら受信を止めます。1回は最長3分で、次の登録し直しまで1分以上は受信に戻すので、温度計の値（5分有効）が途切れません。
 - 15分以上受けていないときと、電池が20%未満のときは、管理画面の要対応に示します（下の「要対応」）。
 - 起動時のログは温度計が設定されたことだけを示し、アドレスの値は出しません。
+
+### 設定ファイル（YAML）
+
+自動運転・調光カーブ・毎日のスケジュール・操作は1つのYAMLファイル（最大64KiB）にまとめます。
+どのセクションも省略でき、省略した自動化は動きません。不明なキーや範囲外の値があるファイルは起動時・`--check`・再読み込み時に拒否します。
+
+```yaml
+aircon:
+  default:
+    cool_above: 25.0
+    cool_to: 25
+    stop_below: 22.0
+    heat_below: 15.0
+    heat_to: 20
+    heat_until: 22.0
+  bedroom:
+    cool_above: 26.5
+    cool_to: 26
+  guest: {} # 空にすると、そのlabelのエアコンは自動運転しない
+
+lights:
+  - at: "00:00"
+    level: 26
+    kelvin: 2700
+    hold: true
+  - at: sunrise
+    earliest: "05:00"
+    percent: 20
+    kelvin: 2700
+  - at: "10:00"
+    percent: 80
+    kelvin: 5000
+  - at: sunset
+    percent: 80
+    kelvin: 5000
+  - at: "22:00"
+    percent: 20
+    kelvin: 2700
+    hold: true
+
+schedules:
+  - at: "00:00"
+    on: razor
+  - at: "05:00"
+    off: razor
+
+scenes:
+  おやすみ:
+    - off: room
+    - door: lock
+  帰宅:
+    - on: 空調
+    - near: 100
+      wait: 30
+    - door: unlock
+    - on: room
+```
+
+| トップレベルキー | 内容 |
+| --- | --- |
+| `aircon` | `default` またはlabel名ごとのエアコン自動運転ルール。label名の一致が `default` より優先され、`{}` で明示的に無効化できます |
+| `lights` | 1日の明るさと色温度のキーフレーム配列（Asia/Tokyo）。`at`（`"HH:MM"`・`sunrise`・`sunset`）、`earliest`/`latest`（日の出・日の入りの下限・上限）、`level`（1〜254）か `percent`（1〜100）、`kelvin`（1000〜10000）、`hold`（`true` なら次の点まで一定に保つ。省略時は線形補間） |
+| `schedules` | 毎日のlabel ON/OFF予定（Asia/Tokyo）。`at`（`"HH:MM"`）と `on` か `off`（label名）の配列 |
+| `scenes` | 名前ごとの複数ステップ操作。詳細は下の「[操作](#操作)」 |
 
 ### ログ
 
@@ -219,11 +291,11 @@ curl http://home-link.example:5011/api/lights/watch
 | 機器（最初の画面） | 台帳の機器の一覧。名前、付いているlabel、入っているプラグと、未接続・登録が外れた・応答なし・無視の機器はその状態を示します。選ぶと機器の画面を開きます。要対応があれば一覧の上に1行ずつ、何が・いつから・取る操作を示し、選ぶと照明の接続か温度計の画面を開きます |
 | 機器の画面 | 名前の変更、labelの割り当て（チェックで付け外し）、無視の設定、プラグの入り切り、台帳からの削除（確認してから） |
 | ラベル（右上のメニュー） | labelの一覧と作成。一覧は固定・自動調光の別、機器の台数、入っているかを示します。名前を入れて「追加」で作り、そのlabelの画面を開きます |
-| labelの画面 | 名前の変更、入り切り、調光（なし・自動調光・固定）、固定の明るさ（%）と色温度（K）、毎日の時刻での入・切、機器の割り当て、削除（確認してから） |
+| labelの画面 | 名前の変更、入り切り、調光（なし・自動調光・固定）、固定の明るさ（%）と色温度（K）、設定ファイルにある毎日の予定の表示、機器の割り当て、削除（確認してから） |
 | 温度計（右上のメニュー） | 台帳の温湿度計ごとの温度・湿度・電池（名前から機器の画面へ。応答なし・自動運転の切も示します）と、SwitchBotの温度計の温度・湿度・CO2・電池と受けた時刻。SwitchBotの温度計は鉛筆のボタンで名前を付けられ、「自動運転」を開くと、エアコンを動かすかの入・切とlabelを選べます。受信が途絶えたときは、最後に受けた時刻だけを示します。温度計の要対応を上部に示します |
 | 照明の接続（右上のメニュー） | 照明ごとに、いつからつながっているかと最後に答えた時刻、切れている照明はいつからか・つなぎ直した回数・網の層で届くか。登録が外れた照明は「登録が外れた」といつから、自動で登録し直していること、戻らない理由・試した回数・14日で何回目かを示します。matterjs-serverに届かないときと、照明の要対応は画面の上部に示します。「14日の履歴」を開くとつながらなかった区間を新しい順に並べます。台帳の照明を選ぶと機器の画面（名前・label・削除）を開きます。台帳に無い照明（製品名で出ます）にはごみ箱のボタンがあり、確認してmatterjs-serverの登録を消します |
 | PC（右上のメニュー） | home-linkにつながっているPCの一覧。ボタンはPCの状態（「動作中」「スリープ中」）を示し、押すとスリープと復帰を切り替えます。状態を知らせないPCには「スリープ」「復帰」の2つを出します。PCが受け付けなかったときと、つながっていないときは理由を画面の上部に示します |
-| 操作（右上のメニュー） | 操作（「おやすみ」「帰宅」など）ごとのステップと「実行」。結果は操作の下に示し、失敗したステップはその理由を示します。電話の位置を待つステップでは止まり、続きは電話のウィジェットから実行します。「定義」を開くとYAMLを編集して保存できます。登録した電話の一覧と削除、自宅の位置が登録済みかと削除もここにあります |
+| 操作（右上のメニュー） | 操作（「おやすみ」「帰宅」など）ごとのステップと「実行」。結果は操作の下に示し、失敗したステップはその理由を示します。電話の位置を待つステップでは止まり、続きは電話のウィジェットから実行します。「設定ファイル」を開くと読み込み中のYAMLを確認できます。登録した電話の一覧と削除、自宅の位置が登録済みかと削除もここにあります |
 | エアコン（右上のメニュー） | 外気温とその時刻。エアコンごとに、動かす温湿度計の名前と室温・湿度、今の運転（「冷房 25℃」「切」など）、直近の判断の理由。「設定」に家の住所の登録 |
 
 変えた値はその場でAPIへ送り、保存ボタンはありません。値の誤りはその入力の下に、サーバーが受け付けなかった理由は画面の上部に示します。
@@ -482,9 +554,9 @@ Thread網の資格情報（dataset）は、matterjs-serverに `set_thread_datase
 | `POST /api/devices/{id}/on`・`/off` | プラグやエアコンなど、照明以外で入り切りできる機器1台を入・切にします。温湿度計は、同じlabelのエアコンへ命令を送るかを切り替え、入にしたらその場で判断して送ります。応答は `{"state": "on"}`・`"off"`・`"no_response"`（応答しない・時間内に答えない機器。理由 `reason` と、matterjs-serverの説明 `details` を付けます）。答えない機器へは、labelと同じく1秒後にもう一度送ります | 404 `device_not_found`、409 `not_connected`・`not_switchable`（照明と、入り切りの無い機器）、502 `switch_failed`・`matter_server_unreachable`、503 `matter_server_not_configured` |
 | `POST /api/devices/{id}/mode` | Mode Selectを持つ機器1台を、そのモードの1つ `{"mode": 1}` に切り替えます。応答は `{"mode": 1}` | 404 `device_not_found`、409 `not_connected`・`no_modes`、422 `unknown_mode`、502 `mode_failed`・`matter_server_unreachable`、503 `matter_server_not_configured`、504 `no_response` |
 | `DELETE /api/devices/{id}` | 機器の削除。その機器自身のmatterjs-serverの登録（node）も消します。機器を一覧に並べるブリッジは消しません。matterjs-serverに届かないときは台帳の行を残します | 404 `device_not_found`、502 `matter_server_unreachable`・`node_not_removed` |
-| `GET /api/labels` | labelの一覧。性質（`auto`・`override_level`・`override_kelvin`）、毎日の切り替え `schedule`、最後のON・OFF `on`（`true`・`false`・未操作の `null`）、割り当てた機器の台数 `device_count`、上書き中か `boosted` つき | |
-| `POST /api/labels` | labelの作成。本文は `{"name": "work", "override_level": 254, "override_kelvin": 5000}`、`{"name": "ambient", "auto": true}`、`{"name": "razor", "schedule": [{"time": "00:00", "on": true}, {"time": "05:00", "on": false}]}` など（下の「label」） | 400 `invalid_label_name`・`invalid_label`、409 `duplicate_label_name` |
-| `PATCH /api/labels/{id}` | labelの名前・性質・`schedule` のうち、送った項目だけを変更します。`override_level`・`override_kelvin` を `null` にすると上書きの値を外し、`schedule` は送ったもので置き換えます（`[]` で消す） | 400 `invalid_label_name`・`invalid_label`、404 `label_not_found`、409 `duplicate_label_name` |
+| `GET /api/labels` | labelの一覧。性質（`auto`・`override_level`・`override_kelvin`）、設定ファイルに書かれた毎日の切り替え `schedule`、最後のON・OFF `on`（`true`・`false`・未操作の `null`）、割り当てた機器の台数 `device_count`、上書き中か `boosted` つき | |
+| `POST /api/labels` | labelの作成。本文は `{"name": "work", "override_level": 254, "override_kelvin": 5000}`、`{"name": "ambient", "auto": true}` など（下の「label」） | 400 `invalid_label_name`・`invalid_label`、409 `duplicate_label_name` |
+| `PATCH /api/labels/{id}` | labelの名前・性質のうち、送った項目だけを変更します。`override_level`・`override_kelvin` を `null` にすると上書きの値を外します | 400 `invalid_label_name`・`invalid_label`、404 `label_not_found`、409 `duplicate_label_name` |
 | `DELETE /api/labels/{id}` | labelの削除。割り当てた機器は、ほかのlabelだけになります | 404 `label_not_found` |
 | `POST /api/labels/{id}/on`・`/off`・`/toggle` | labelの機器（照明・プラグ・エアコン、無視の機器を除く）をON・OFF・切り替えにします（下の「label」）。`/toggle` は本文 `{"from": true\|false}`（押した時に見えていた状態）を受けます。応答は、行った操作 `action`（`on`・`off`・`release`）、操作後の `on`・`boosted`、件数（`switched`・`no_response`・`failed`・`missing`）、機器ごとの結果 `devices` と、登録が外れた機器 `missing_devices` です | 400 `invalid_toggle`、404 `label_not_found`、422 `label_has_no_devices`、503 `matter_server_not_configured`、502 `matter_server_unreachable` |
 | `GET /api/wifi` | 保存したWi-Fiの一覧（`id`・`ssid`・機器に渡すものか `for_devices`）。パスワードは返しません | |
@@ -494,12 +566,13 @@ Thread網の資格情報（dataset）は、matterjs-serverに `set_thread_datase
 | `POST /api/commission` | 0.1.32までのアプリの登録。Wi-FiかThreadかを指定して機器をmatterjs-serverへBluetoothで登録（commissioning）し、台帳に登録 | 400 `missing_setup_code`・`invalid_qr_payload`・`invalid_manual_code`・`invalid_network`・`invalid_device_name`、409 `wifi_not_set`、422 `device_not_found`・`wrong_code`・`wifi_failed`・`thread_failed`・`commission_failed`、504 `commission_timeout`、502 `matter_server_unreachable`、503 `matter_server_not_configured`・`bluetooth_unavailable`・`thread_not_ready` |
 | `GET /api/meter` | SwitchBotの温度計の今の値。`{"address":"AA:BB:CC:DD:EE:01","name":"リビング","labels":[{"id":8,"name":"living"}],"on":true,"reading":{"temperature":26.7,"humidity":57,"co2":717,"battery":74},"received_at":1792143307,"fresh_for":300}`。`received_at` はUnix秒で、それから `fresh_for` 秒を過ぎると `reading` は `null` になります。未設定なら `address` も `null`、名前を付けていなければ `name` は `null` です。`labels` と `on` は、[エアコンの自動運転](#エアコンの自動運転)で温湿度計として動かすlabelと、動かすか（既定は `true`）です | |
 | `PUT /api/meter` | SwitchBotの温度計の、本文にある項目だけを変えます。`name`（前後の空白を除いて1〜100文字。`null` で付けていない状態へ戻します）、`labels`（labelのidの配列）、`on`（`true`・`false`）。labelを変えるか入にすると、その場で判断してエアコンへ送ります。応答は `GET /api/meter` と同じです | 400 `invalid_meter`、404 `label_not_found` |
-| `GET /api/aircon` | エアコンの自動運転。台帳のエアコンごとの今の状態 `aircons`（台帳の順。各要素は `{"id","name","state","on","mode","setpoint","sensor","reading","reason"}`。`mode` は `cool`・`heat`・`dry`・`fan_only`・`auto`・`off`、`setpoint` は今の運転の設定温度℃。`sensor` は動かす温湿度計 `{"id","name"}`（SwitchBotの温度計は `id` が `null`、無ければ `null`）、`reading` はその室温・湿度 `{"temperature","humidity"}`、`reason` はそのエアコンの直近の判断の理由。matterjs-serverから読めないかエアコンが無ければ空の配列）、外気温 `outdoor`（`{"temperature","at","fetched_at","fresh"}`。`at` はその値の時刻、`fresh` は2時間以内か。まだ取っていなければ `null`）、家の位置 `location`（`{"name","latitude","longitude","registered"}`）、直近の実行 `runs`（新しい順に144回分） | |
+| `GET /api/aircon` | エアコンの自動運転。台帳のエアコンごとの今の状態 `aircons`（台帳の順。各要素は `{"id","name","state","on","mode","setpoint","rule","sensor","reading","reason"}`。`mode` は `cool`・`heat`・`dry`・`fan_only`・`auto`・`off`、`setpoint` は今の運転の設定温度℃、`rule` は適用中の自動運転ルール（無ければ `null`）。`sensor` は動かす温湿度計 `{"id","name"}`（SwitchBotの温度計は `id` が `null`、無ければ `null`）、`reading` はその室温・湿度 `{"temperature","humidity"}`、`reason` はそのエアコンの直近の判断の理由。matterjs-serverから読めないかエアコンが無ければ空の配列）、外気温 `outdoor`（`{"temperature","at","fetched_at","fresh"}`。`at` はその値の時刻、`fresh` は2時間以内か。まだ取っていなければ `null`）、家の位置 `location`（`{"name","latitude","longitude","registered"}`）、直近の実行 `runs`（新しい順に144回分） | |
 | `GET /api/aircon/runs` | 14日分の実行の記録（古い順）。`?since=`（Unix秒）でそれ以降に絞れます。各回はエアコン1台分で、時刻 `at`、きっかけ `trigger`（`scheduled`・`sensor`。0.1.72までの記録には自動運転の入・切の `switch` もあります）、エアコンの名前 `aircon` とid `aircon_id`、温湿度計の名前 `sensor`、室温 `temperature`・湿度 `humidity`・外気温 `outdoor`、決めた命令 `command`、結果 `result`、理由 `reason` を持ちます | |
 | `GET /api/location` | 家の位置。登録した住所 `address`、見つかった場所の名前 `name`、`latitude`・`longitude`、登録済みか `registered`。未登録なら東京（新宿）の座標です。`pin` は、電話が自宅で測った自宅そのものの位置 `{"latitude","longitude"}`（未登録なら `null`）で、[操作](#操作)の `near` が距離を測る起点です | |
 | `PUT /api/location` | 本文 `{"address": "東京都新宿区西新宿2-8-1"}` の住所を国土地理院の住所検索で引き、最初の候補を家の位置にします。見つからないときと届かないときは前の位置のままです。本文が `{"pin": {"latitude": 35.6895, "longitude": 139.6917}}` なら自宅の位置 `pin` だけを置き、`{"pin": null}` で消します。住所を変えても `pin` は残ります。応答は `GET /api/location` と同じです | 400 `invalid_location`、404 `address_not_found`、502 `address_search_unreachable` |
-| `GET /api/scenes` | [操作](#操作)の定義。書かれたままのYAML `yaml` と、読んだ結果 `scenes`（`[{"name": "帰宅", "steps": ["near: 100", "door: unlock"]}, …]`） | |
-| `PUT /api/scenes` | 操作の定義を、本文 `{"yaml": "…"}` のYAMLで置き換えます。読めないYAMLは理由を返し、前の定義のままです。応答は `GET /api/scenes` と同じです | 400 `invalid_scenes` |
+| `GET /api/config` | 読み込み中のYAML設定ファイル（`configured`・`yaml`・`aircon`・`lights`・`schedules`・`scenes`） | |
+| `POST /api/reload` | 起動時に指定したYAML設定ファイルを読み直します。読めない場合は前の設定のままです | 400 `invalid_config`、409 `config_not_configured` |
+| `GET /api/scenes` | 設定ファイルの[操作](#操作)。読み込み中のYAML `yaml` と、操作一覧 `scenes`（`[{"name": "帰宅", "steps": ["near: 100", "door: unlock"]}, …]`） | |
 | `POST /api/scenes/{name}/run` | 操作を実行します（下の「[操作](#操作)」）。本文は無くてもよく、電話からは `{"from": 0, "phone": "…", "location": {"latitude","longitude","accuracy","age_ms"}}` を送ります | 400 `invalid_run`、404 `scene_not_found` |
 | `GET /api/phones` | 登録した電話の一覧（`id`・`name`・登録した時刻 `registered_at`） | |
 | `PUT /api/phones/{id}` | 電話を登録します。本文は `{"name": "Pixel 9"}`。`id` は電話のアプリが自分で作る英数字とハイフンの8〜64文字で、同じ `id` なら名前だけを変えます | 400 `invalid_phone` |
@@ -510,8 +583,7 @@ Thread網の資格情報（dataset）は、matterjs-serverに `set_thread_datase
 | `POST /api/lights/on` | 0.1.37までのアプリの照明オン。上書きの値を持たないlabelをすべてONにし、無視の照明と、上書きの値を持つlabelだけが付いた照明を除く全部の照明をオンにします。照明ごとの結果（`switched`・`no_response`・`failed`・`ignored`・`override`）と、それらを除いた件数を返します。プラグは切り替えません | 503 `matter_server_not_configured`、502 `matter_server_unreachable` |
 | `POST /api/lights/off` | 0.1.37までのアプリの照明オフ。すべてのlabelをOFFにし（上書きもやめます）、全部の照明をオフにします。応答は `on` と同じ形です | 同上 |
 | `POST /api/lights/boost` | 0.1.37までのウィジェットの「仕事」「作業」。本文 `{"label": "作業"}` の名前のlabelを `/toggle` と同じく切り替えます。応答は `/toggle` と同じ形で、`action` はONにしたとき `boost`、それ以外は `release` です | 400 `invalid_boost`、404 `label_not_found`、422 `label_has_no_lights`、503 `matter_server_not_configured`、502 `matter_server_unreachable` |
-| `GET /api/lights/schedule` | 明るさと色温度の自動調整の設定（`settings`）、labelと割り当てた機器（`labels`）、直近の調整の記録（`runs`、新しい順に144回分） | |
-| `PUT /api/lights/schedule` | 自動調整の設定のうち、送った項目だけを変更します。応答は `GET` と同じ形です | 400 `invalid_schedule` |
+| `GET /api/lights/schedule` | 明るさと色温度の自動調整が有効か（`enabled`）、設定ファイルのキーフレーム（`keyframes`）、labelと割り当てた機器（`labels`）、直近の調整の記録（`runs`、新しい順に144回分） | |
 | `POST /api/door/unlock` | 玄関のSESAMEの解錠をCANDY HOUSEのWeb APIへ送り、受け付けられたら `{"status":"accepted"}` を返します | 503 `sesame_not_configured`、502 `sesame_rejected`（CANDY HOUSEのHTTPステータスを `message` に含みます）・`sesame_unreachable` |
 | `POST /api/door/lock` | 玄関のSESAMEの施錠をCANDY HOUSEのWeb APIへ送り、受け付けられたら `{"status":"accepted"}` を返します | 503 `sesame_not_configured`、502 `sesame_rejected`（CANDY HOUSEのHTTPステータスを `message` に含みます）・`sesame_unreachable` |
 | `GET /api/pcs` | つながっているPCの一覧（名前の順）。`[{"name":"書斎","sleeping":false}]`。`sleeping` はPCが最後に知らせた状態で、知らせていなければ `null` です | |
@@ -639,7 +711,8 @@ labelには、次の性質を持たせられます。
 | --- | --- |
 | `auto` | 自動調光連動。`true` のlabelの照明は、下の「明るさと色温度の自動調整」に従います |
 | `override_level`・`override_kelvin` | 上書きの値（明るさ1〜254、色温度1000〜10000K）。2つは両方を指定するか、両方を `null` にします。ONの間、labelの照明をこの値に固定し、自動調整しません。`auto` とは同じlabelに持てません |
-| `schedule` | 毎日の切り替え。`[{"time": "00:00", "on": true}, {"time": "05:00", "on": false}]` の形で、時刻（Asia/Tokyo、`00:00`〜`23:59`）ごとにONかOFFを送ります。間に手で切り替えた状態は、次の時刻まで保ちます。下の「予定の実行」 |
+
+毎日の決まった時刻でのON・OFFは、設定ファイルの `schedules` にlabel名と時刻（Asia/Tokyo、`00:00`〜`23:59`）で書きます（下の「予定の実行」）。間に手で切り替えた状態は、次の時刻まで保ちます。
 
 labelの操作（`POST /api/labels/{id}/on`・`/off`・`/toggle`）は、labelの機器のうち無視の機器を除く照明・プラグ・エアコンに送ります。
 
@@ -692,7 +765,7 @@ labelの `on` は、切り替えが届いた後、上書きの値を送る前に
 | `ambient` | `auto: true` | 普段の照明。ON/OFFで点け消しし、点いている間は自動調整に従います |
 | `work` | 上書き 254・5000K | 仕事用のデスクライト。切り替えで100%・5000Kで点け、もう一度押すと消えます |
 | `game`・`kitchen` | 上書き 203・5000K | `ambient` の照明の一部。切り替えで昼の明るさにし、もう一度押すと `ambient` の自動調整に戻ります |
-| `razor` | `schedule` 00:00 ON・05:00 OFF | 電気シェーバーをつないだプラグ。夜中だけ電源を入れます |
+| `razor` | 設定ファイルの `schedules` で 00:00 ON・05:00 OFF | 電気シェーバーをつないだプラグ。夜中だけ電源を入れます |
 
 ```sh
 curl -X POST http://home-link.example:5011/api/labels -H 'content-type: application/json' -d '{"name":"ambient","auto":true}'
@@ -714,14 +787,18 @@ curl -X POST http://home-link.example:5011/api/labels/2/toggle
 同じlabelに温湿度計が複数あるときは、自動運転が入で、応答して室温を測れている最初の1台（台帳の順、SwitchBotの温度計は最後）を使います。
 SwitchBotの温度計は、最後の受信から5分を過ぎると使いません。
 
-10分ごと（毎時0分・10分・…）と、温湿度計を入にしたときに、エアコンごとに室温から次のように決めます。
+10分ごと（毎時0分・10分・…）と、温湿度計を入にしたときに、エアコンごとに設定ファイル（`aircon`）のルールへ照らして運転を決めます。
+設定が無いエアコン（`aircon` が空、該当labelも `default` も未定義、または対象labelが空の `{}`）は何も送りません。
+label名のエントリがあれば `default` より優先されます。
 
-| 室温 | 送るもの |
+設定できる項目は次のとおりです。使う条件だけを書けます。
+
+| 項目 | 意味 |
 | --- | --- |
-| 25℃を超える | 冷房25℃（冷房25℃で運転中なら送らない） |
-| 22〜25℃ | 暖房中なら止める。ほかは何も送らない |
-| 22℃未満 | 冷房・除湿などの運転を止める。暖房中は止めない |
-| 15℃未満 | 暖房20℃（暖房20℃で運転中なら送らない） |
+| `cool_above`・`cool_to` | 室温が `cool_above`（℃）を超えたら、冷房を `cool_to`（16〜32℃）にする（2つ組で指定） |
+| `stop_below` | 室温が `stop_below`（℃）を下回ったら、暖房以外の運転を止める |
+| `heat_below`・`heat_to` | 室温が `heat_below`（℃）を下回ったら、暖房を `heat_to`（16〜32℃）にする（2つ組で指定） |
+| `heat_until` | 暖房中に室温が `heat_until`（℃）以上になったら止める |
 
 - エアコンは信号のたびに鳴るので、エアコンの子機の今の状態（Matterの属性）と比べ、変わるときだけ送ります。
   リモコンで変えた状態は子機に伝わらないため、比べる対象は最後にhome-linkなどが子機へ送った状態です。
@@ -735,9 +812,11 @@ SwitchBotの温度計は、最後の受信から5分を過ぎると使いませ�
 ```sh
 curl -s localhost:5011/api/aircon
 # {"aircons":[{"id":23,"name":"エアコン","state":"connected","on":true,"mode":"cool","setpoint":25.0,
+#              "rule":{"cool_above":25.0,"cool_to":25,"stop_below":22.0,"heat_below":15.0,"heat_to":20,"heat_until":22.0},
 #              "sensor":{"id":27,"name":"寝室・温湿度計"},"reading":{"temperature":26.4,"humidity":48.2},
 #              "reason":"室温が26.4℃で25℃を超えているが、冷房25℃で運転中"},
 #             {"id":28,"name":"リビングのエアコン","state":"connected","on":false,"mode":"cool","setpoint":26.0,
+#              "rule":{"cool_above":25.0,"cool_to":25,"stop_below":22.0,"heat_below":15.0,"heat_to":20,"heat_until":22.0},
 #              "sensor":{"id":null,"name":"リビング"},"reading":{"temperature":24.1,"humidity":61.0},
 #              "reason":"室温が24.1℃で22〜25℃のため、変えない"}],
 #  "outdoor":{"temperature":15.0,"at":"2026-11-06T20:00:00+09:00","fetched_at":"2026-11-06T20:00:12+09:00","fresh":true},
@@ -752,6 +831,7 @@ curl -s localhost:5011/api/aircon
 | --- | --- |
 | `sent` | エアコンが受け付けた |
 | `unchanged` | 送る必要が無かった |
+| `disabled` | 設定ファイルにそのエアコン向けの自動運転ルールが無い |
 | `held` | labelか機器の入り切りで切ってあるため送らなかった（入れると再開します。0.1.72までの記録では、自動運転の切） |
 | `no_reading` | 同じlabelに入の温湿度計が無いか、室温を測れていない |
 | `no_aircon` | エアコンが見つからない |
@@ -759,18 +839,11 @@ curl -s localhost:5011/api/aircon
 
 ### 明るさと色温度の自動調整
 
-有効にすると、10分ごと（毎時0分・10分・…）に、自動調光連動のlabelの照明のうち点いているものの明るさと色温度を、その時刻の値へ合わせます。既定では無効です。
-明るさの割合はLevel Controlの254を100%とします（80%は203、40%は102）。
+設定ファイルの `lights` にキーフレームを書くと、10分ごと（毎時0分・10分・…）に、自動調光連動のlabelの照明のうち点いているものの明るさと色温度を、その時刻の値へ合わせます。`lights` を書かないときは無効です。
+明るさの割合はLevel Controlの254を100%とします（80%は203、40%は102）。YAMLでは `level`（1〜254）か `percent`（1〜100）のどちらかを選べます。
 
-| 時間帯 | 明るさ | 色温度 |
-| --- | --- | --- |
-| 朝: 日の出（5時より前なら5時）→ `morning_end_minute` | `night_level` → `day_level` へ線形に上げる | `warm_kelvin` → `cool_kelvin` へ線形に上げる |
-| 昼: `morning_end_minute` → 日の入り | `day_level` | `cool_kelvin` |
-| 夕: 日の入り → 22時 | `day_level` → `night_level` へ線形に下げる | `cool_kelvin` → `warm_kelvin` へ線形に下げる |
-| 夜: 22時 → 0時 | `night_level` | `warm_kelvin` |
-| 深夜: 0時 → 翌朝の開始 | `night_level` の `late_night_percent`%（既定は半分、1以上） | `warm_kelvin` |
-
-- 朝の上昇は、深夜の値ではなく通常の `night_level` から始まります。
+- 各キーフレームの時刻 `at` には `"HH:MM"`（Asia/Tokyo）、`sunrise`、`sunset` を書けます。`sunrise`・`sunset` には下限 `earliest` と上限 `latest` を付けられます。
+- 隣り合うキーフレームの間は明るさ・色温度とも線形に補間します。`hold: true` を付けたキーフレームは次のキーフレームまでその値で一定に保ちます。
 - 日の出・日の入りは、家の位置（`PUT /api/location`、未登録なら東京・新宿）とAsia/Tokyoの時刻で計算します。
 - 値は全体の設定だけを使います。labelごとの値はありません。
 - 色温度と明るさは、照明ごとに報告された範囲へ収めます。色温度に対応しない照明へは色温度を、調光しない照明へは明るさを送りません。
@@ -779,14 +852,6 @@ curl -s localhost:5011/api/aircon
 - ただし、照明が今報告している明るさ（`8/0`）か色温度（`768/7`）が前回送った値から離れていれば（明るさ2・色温度5mired超）、送り直します。
   壁のスイッチで電源を入れ直して明るく・青白く戻った照明を、次の調整で直すためです。自動調光連動のlabelが無い照明（`manual`）には送りません。
 - labelのONや照明オンの後の調整は、そのとき点けた照明だけを対象にします。ほかの照明は次の10分ごとの調整に任せ、応答しない照明で要求を待たせません。
-
-| 設定 | 既定値 | 内容 |
-| --- | --- | --- |
-| `enabled` | `false` | 自動調整を行うか |
-| `morning_end_minute` | `600`（10:00） | 朝の上昇が昼の値に達する時刻（0時からの分、301〜1319） |
-| `day_level`・`night_level` | `203`・`102` | 昼と夜の明るさ（1〜254） |
-| `warm_kelvin`・`cool_kelvin` | `3000`・`5000` | 夜と昼の色温度（K）。`warm_kelvin` は `cool_kelvin` 以下 |
-| `late_night_percent` | `50` | 0時から朝の開始までの明るさを、`night_level` の何%にするか（1〜100、四捨五入）。`100` で減らしません |
 
 点灯を伴う書き込みはしません。
 
@@ -808,12 +873,9 @@ curl -s localhost:5011/api/aircon
 記録はメモリだけに持ち、再起動で消えます。
 
 ```sh
-curl -X PUT http://home-link.example:5011/api/lights/schedule -H 'content-type: application/json' -d '{"enabled":true}'
-# {"settings":{"enabled":true,"morning_end_minute":600,"day_level":203,"night_level":102,"warm_kelvin":3000,"cool_kelvin":5000,"late_night_percent":50},
-#  "labels":[{"id":1,"name":"ambient","auto":true,…,"devices":[{"id":5,"name":"リビング1"},…]},…],"runs":[…]}
-
 curl http://home-link.example:5011/api/lights/schedule
-# {…,"runs":[{"at":"2026-10-05T23:00:00+09:00","trigger":"scheduled","sunrise":"05:39","sunset":"17:23","level":102,"kelvin":3000,"commands":2,
+# {"enabled":true,"keyframes":[…],"labels":[{"id":1,"name":"ambient","auto":true,…,"devices":[{"id":5,"name":"リビング1"},…]},…],
+#  "runs":[{"at":"2026-10-05T23:00:00+09:00","trigger":"scheduled","sunrise":"05:39","sunset":"17:23","level":102,"kelvin":3000,"commands":2,
 #   "lights":[{"node_id":1,"endpoint":3,"name":"リビング1","labels":["ambient"],"target_level":102,"target_kelvin":3000,
 #              "decision":"sent","level":102,"mireds":333},
 #             {"node_id":5,"endpoint":1,"name":"デスク","labels":["work"],"target_level":102,"target_kelvin":3000,"decision":"manual"},…]},…]}
@@ -835,20 +897,8 @@ curl http://home-link.example:5011/api/lights/schedule
 
 ### 操作
 
-操作は、名前と、上から順に実行するステップの並びです。定義は1つのYAMLで、管理画面の「操作」・`PUT /api/scenes`・MCPの `set_scenes` で書き換えます。
-書き換えはすぐ効き、home-linkを作り直す必要はありません。何も書いていないhome-linkは、次の定義を持ちます。
-
-```yaml
-おやすみ:
-  - door: lock
-おはよう: []
-外出:
-  - door: lock
-帰宅:
-  - near: 100
-    wait: 30
-  - door: unlock
-```
+操作は、名前と、上から順に実行するステップの並びです。設定ファイルの `scenes` に書きます。
+書き換えた後は `SIGHUP` または `POST /api/reload` で即座に反映できます。設定ファイルに `scenes` を書かないときは空です。
 
 | ステップ | 内容 |
 | --- | --- |
@@ -858,15 +908,16 @@ curl http://home-link.example:5011/api/lights/schedule
 | `http: POST http://…` | HTTPの要求を送ります（GET・POST・PUT・PATCH・DELETE）。`body:` にYAMLで書いた値をJSONで付けられます。2xx以外は失敗です |
 | `near: 100` | 登録した電話が自宅（`pin`）から100m以内に入るまで、ここで待ちます。`wait: 30` は電話が待つ分（1〜180、既定30）で、過ぎたら続きは実行しません |
 
-たとえば、エアコンは押した時に入れ、解錠と照明は自宅に着いてからにするなら、こう書きます。
+たとえば、エアコンは押した時に入れ、解錠と照明は自宅に着いてからにするなら、設定ファイルの `scenes` にこう書きます。
 
 ```yaml
-帰宅:
-  - on: 空調
-  - near: 100
-    wait: 30
-  - door: unlock
-  - on: room
+scenes:
+  帰宅:
+    - on: 空調
+    - near: 100
+      wait: 30
+    - door: unlock
+    - on: room
 ```
 
 `POST /api/scenes/{name}/run` は、`from` 番目（0から）のステップから順に実行し、各ステップの結果を返します。
@@ -927,7 +978,7 @@ APIと同じポートで、認証はありません。道具はAPIへの要求�
 | 道具 | 引数 | 対応するAPI |
 | --- | --- | --- |
 | `list_labels` | なし | `GET /api/labels` |
-| `create_label` | `name`、`auto`・`override_level`・`override_kelvin`・`schedule`（任意） | `POST /api/labels` |
+| `create_label` | `name`、`auto`・`override_level`・`override_kelvin`（任意） | `POST /api/labels` |
 | `update_label` | `id` と、変える項目 | `PATCH /api/labels/{id}` |
 | `delete_label` | `id` | `DELETE /api/labels/{id}` |
 | `list_devices` | なし | `GET /api/devices` |
@@ -936,7 +987,6 @@ APIと同じポートで、認証はありません。道具はAPIへの要求�
 | `list_pcs` | なし | `GET /api/pcs` |
 | `sleep_pc`・`wake_pc` | PCの `name` | `POST /api/pcs/{name}/sleep`・`/wake` |
 | `get_scenes` | なし | `GET /api/scenes` |
-| `set_scenes` | `yaml` | `PUT /api/scenes` |
 | `run_scene` | 操作の `name` | `POST /api/scenes/{name}/run`（`near` のステップで止まります） |
 
 ```sh

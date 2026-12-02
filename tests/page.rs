@@ -25,11 +25,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// home-link, started from the built binary on a ledger of its own.
+/// home-link, started from the built binary on a ledger and config file of its own.
 struct Home {
     child: Child,
     url: String,
     db: std::path::PathBuf,
+    config: std::path::PathBuf,
     http: reqwest::Client,
     _scratch: Scratch,
 }
@@ -38,6 +39,34 @@ impl Home {
     async fn start() -> Self {
         let scratch = Scratch::new("page");
         let db = scratch.path().join("home-link.db");
+        let config = scratch.path().join("home-link.yaml");
+        let yaml = [
+            "# 操作ごとに、上から順に実行するステップを書く。",
+            "schedules:",
+            "  - at: \"07:00\"",
+            "    on: 作業",
+            "  - at: \"23:30\"",
+            "    off: 作業",
+            "scenes:",
+            "  おやすみ:",
+            &format!("    - off: {ROUTINE}"),
+            "    - door: lock",
+            "  おはよう:",
+            &format!("    - on: {ROUTINE}"),
+            "  外出:",
+            &format!("    - off: {ROUTINE}"),
+            "    - door: lock",
+            "    - on: 無いlabel",
+            "  帰宅:",
+            &format!("    - on: {ROUTINE}"),
+            &format!("    - {HTTP_STEP}"),
+            "    - near: 100",
+            "      wait: 30",
+            "    - door: unlock",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&config, yaml).expect("writes test config");
         let http = reqwest::Client::new();
         for _ in 0..TRIES {
             let port = free_port();
@@ -51,6 +80,7 @@ impl Home {
                 .env("LOG_LEVEL", "off")
                 .env("GSI_URL", format!("{closed}/gsi"))
                 .env("OPEN_METEO_URL", format!("{closed}/meteo"))
+                .arg(&config)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -76,6 +106,7 @@ impl Home {
                     child,
                     url,
                     db,
+                    config,
                     http,
                     _scratch: scratch,
                 };
@@ -249,8 +280,7 @@ async fn furnish(home: &Home) -> (i64, i64) {
         .call(
             post.clone(),
             "/api/labels",
-            &json!({"name": "作業", "override_level": 254, "override_kelvin": 5000,
-                "schedule": [{"time": "07:00", "on": true}, {"time": "23:30", "on": false}]}),
+            &json!({"name": "作業", "override_level": 254, "override_kelvin": 5000}),
         )
         .await["id"]
         .as_i64()
@@ -302,13 +332,6 @@ async fn furnish(home: &Home) -> (i64, i64) {
         )
         .await;
     }
-    let yaml = format!(
-        "# 操作ごとに、上から順に実行するステップを書く。\nおやすみ:\n  - off: {ROUTINE}\n  - door: lock\n\
-         おはよう:\n  - on: {ROUTINE}\n外出:\n  - off: {ROUTINE}\n  - door: lock\n  - on: 無いlabel\n\
-         帰宅:\n  - on: {ROUTINE}\n  - {HTTP_STEP}\n  - near: 100\n    wait: 30\n  - door: unlock\n"
-    );
-    home.call(reqwest::Method::PUT, "/api/scenes", &json!({"yaml": yaml}))
-        .await;
     for (id, name) in PHONES {
         home.call(
             reqwest::Method::PUT,
@@ -639,7 +662,8 @@ async fn devices_not_answering(ctx: Arc<Ctx>) {
 
 async fn nothing_set_up(ctx: Arc<Ctx>) {
     let home = &ctx.home;
-    home.call(reqwest::Method::PUT, "/api/scenes", &json!({"yaml": ""}))
+    std::fs::write(&home.config, "").expect("clears test config");
+    home.call(reqwest::Method::POST, "/api/reload", &Value::Null)
         .await;
     for (id, _) in PHONES {
         home.call(

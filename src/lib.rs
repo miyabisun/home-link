@@ -1,6 +1,7 @@
 pub mod aircon;
 mod ble_proxy;
 pub mod commission;
+pub mod config;
 pub mod link;
 pub mod matter;
 mod mcp;
@@ -17,8 +18,9 @@ pub mod watch;
 mod watcher;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -318,13 +320,16 @@ fn migrate_without_rooms(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Legacy settings key read only by schema migrations v9 and v11.
+const LEGACY_SCHEDULE: &str = "light_schedule";
+
 /// Version 11 keeps the air conditioner's runs for two weeks, and moves the light schedule's
 /// coordinates, when they were changed, to the home's location, their one place since.
 fn migrate_to_the_home_location(db: &Connection) -> rusqlite::Result<()> {
     let schedule: Option<String> = db
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
-            [SCHEDULE],
+            [LEGACY_SCHEDULE],
             |row| row.get(0),
         )
         .optional()?;
@@ -359,6 +364,23 @@ fn migrate_to_the_home_location(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Legacy light schedule fields read only when upgrading an older v8 database to v9.
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyLightSchedule {
+    day_level: u8,
+    cool_kelvin: u16,
+}
+
+impl Default for LegacyLightSchedule {
+    fn default() -> Self {
+        Self {
+            day_level: 203,
+            cool_kelvin: 5000,
+        }
+    }
+}
+
 /// Version 9 makes labels the one way to switch, hold and adjust lights, keeping how
 /// they behave: each label lights at its day's values while on, as boosting did, and
 /// boosted labels stay on; a dedicated one lights at its own. Every device outside a
@@ -366,7 +388,7 @@ fn migrate_to_the_home_location(db: &Connection) -> rusqlite::Result<()> {
 /// off only when "all off" was pressed last. Each label's own values, being dedicated
 /// and the last "all on" or "all off" go.
 fn migrate_to_labels_alone(db: &Connection) -> rusqlite::Result<()> {
-    let settings = load::<schedule::Settings>(db, SCHEDULE)?;
+    let settings = load::<LegacyLightSchedule>(db, LEGACY_SCHEDULE)?;
     let intent = load::<Option<serde_json::Value>>(db, "lights_intent")?
         .map(|intent| intent["action"] != "off");
     db.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;")?;
@@ -439,6 +461,10 @@ fn migrate_to_labels_alone(db: &Connection) -> rusqlite::Result<()> {
 struct AppState {
     db: Mutex<Connection>,
     matter_url: Option<String>,
+    /// Path to the unified YAML configuration file, if configured.
+    config_path: Option<PathBuf>,
+    /// Automation rules loaded from the YAML configuration; defaults to empty (disabled).
+    config: Mutex<config::Config>,
     /// The latest adjustments, newest first; kept in memory only.
     runs: Mutex<VecDeque<serde_json::Value>>,
     /// What the schedule last sent each light, by node and endpoint; kept in memory only.
@@ -535,6 +561,8 @@ impl Home {
         Self(Arc::new(AppState {
             db: Mutex::new(db),
             matter_url,
+            config_path: None,
+            config: Mutex::new(config::Config::default()),
             runs: Mutex::new(VecDeque::new()),
             sent: Mutex::new(HashMap::new()),
             commission_timeout: COMMISSION_TIMEOUT,
@@ -677,6 +705,44 @@ impl Home {
             .expect("set before the Home is shared")
             .pc_times = times;
         self
+    }
+
+    /// Sets the in-memory automation configuration directly.
+    ///
+    /// # Panics
+    /// Panics once the router or a clone shares this `Home`.
+    #[must_use]
+    pub fn with_config(mut self, config: config::Config) -> Self {
+        let state = Arc::get_mut(&mut self.0).expect("set before the Home is shared");
+        state.config = Mutex::new(config);
+        self
+    }
+
+    /// Loads the unified YAML configuration file at `path` and remembers it for reloading.
+    ///
+    /// # Errors
+    /// Fails when `path` cannot be read or fails YAML/semantic validation.
+    ///
+    /// # Panics
+    /// Panics once the router or a clone shares this `Home`.
+    pub fn with_config_file(mut self, path: PathBuf) -> Result<Self, String> {
+        let loaded = config::load(&path)?;
+        let state = Arc::get_mut(&mut self.0).expect("set before the Home is shared");
+        state.config_path = Some(path);
+        state.config = Mutex::new(loaded);
+        Ok(self)
+    }
+
+    /// Reloads the configuration from the configured YAML file, keeping the previous
+    /// configuration unchanged on error.
+    ///
+    /// # Errors
+    /// Fails when no configuration file path is set, or the file cannot be read or validated.
+    ///
+    /// # Panics
+    /// Panics only when the configuration lock is poisoned.
+    pub fn reload_config(&self) -> Result<(), String> {
+        reload_config_from_disk(&self.0).map(|_| ())
     }
 
     pub fn router(&self) -> Router {
@@ -880,7 +946,7 @@ fn router(state: Db) -> Router {
         .route("/lights/on", axum::routing::post(lights_on))
         .route("/lights/off", axum::routing::post(lights_off))
         .route("/lights/boost", axum::routing::post(boost))
-        .route("/lights/schedule", get(get_schedule).put(update_schedule))
+        .route("/lights/schedule", get(get_schedule))
         .route("/lights/watch", get(watcher::status))
         .route("/lights/outages", get(watcher::outages))
         .route("/lights/connected", get(watcher::connected))
@@ -895,7 +961,9 @@ fn router(state: Db) -> Router {
         .route("/pcs/connect", get(pc::connect))
         .route("/pcs/{name}/sleep", axum::routing::post(pc::sleep))
         .route("/pcs/{name}/wake", axum::routing::post(pc::wake))
-        .route("/scenes", get(get_scenes).put(update_scenes))
+        .route("/config", get(get_config))
+        .route("/reload", axum::routing::post(reload_config))
+        .route("/scenes", get(get_scenes))
         .route("/scenes/{name}/run", axum::routing::post(run_scene))
         .route("/phones", get(list_phones))
         .route(
@@ -1678,9 +1746,7 @@ struct Switch {
 }
 
 const LABEL_SELECT: &str = "SELECT id, name, auto, override_level, override_kelvin, \"on\",
-    (SELECT count(*) FROM device_labels WHERE label_id = labels.id),
-    (SELECT json_group_array(json_array(minute, \"on\")) FROM
-        (SELECT minute, \"on\" FROM label_schedules WHERE label_id = labels.id ORDER BY minute))
+    (SELECT count(*) FROM device_labels WHERE label_id = labels.id)
     FROM labels";
 
 fn label_row(row: &rusqlite::Row) -> rusqlite::Result<Label> {
@@ -1690,22 +1756,36 @@ fn label_row(row: &rusqlite::Row) -> rusqlite::Result<Label> {
         override_kelvin: row.get(4)?,
         on: row.get(5)?,
     };
-    let schedule: Vec<(u32, u8)> =
-        serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default();
     Ok(Label {
         id: row.get(0)?,
         name: row.get(1)?,
         boosted: traits.overriding().is_some(),
         traits,
-        schedule: schedule
-            .into_iter()
-            .map(|(minute, on)| Switch {
-                time: schedule::clock(minute),
-                on: on != 0,
-            })
-            .collect(),
+        schedule: Vec::new(),
         device_count: row.get(6)?,
     })
+}
+
+fn schedules_for(name: &str, schedules: &[schedule::TimedSwitch]) -> Vec<Switch> {
+    let mut switches: Vec<(u32, bool)> = schedules
+        .iter()
+        .filter(|s| s.label == name)
+        .map(|s| (s.minute, s.on))
+        .collect();
+    switches.sort_by_key(|&(minute, _)| minute);
+    switches
+        .into_iter()
+        .map(|(minute, on)| Switch {
+            time: schedule::clock(minute),
+            on,
+        })
+        .collect()
+}
+
+fn attach_schedules(items: &mut [Label], schedules: &[schedule::TimedSwitch]) {
+    for label in items {
+        label.schedule = schedules_for(&label.name, schedules);
+    }
 }
 
 fn labels(db: &Connection) -> rusqlite::Result<Vec<Label>> {
@@ -1727,11 +1807,10 @@ fn find_label(db: &Connection, id: i64) -> ApiResult<Label> {
         .ok_or_else(label_not_found)
 }
 
-/// What a label is made of: its name, traits and daily switches by minute.
+/// What a label is made of: its name and traits.
 struct LabelInput {
     name: String,
     traits: schedule::Label,
-    schedule: Vec<(u32, bool)>,
 }
 
 /// The label in `input`, checked.
@@ -1741,18 +1820,12 @@ fn label_input(input: &serde_json::Value) -> ApiResult<LabelInput> {
     let fields = input
         .as_object()
         .ok_or_else(|| invalid("labelはJSONのオブジェクトで送ってください"))?;
-    if let Some(key) = fields.keys().find(|key| {
-        ![
-            "name",
-            "auto",
-            "override_level",
-            "override_kelvin",
-            "schedule",
-        ]
-        .contains(&key.as_str())
-    }) {
+    if let Some(key) = fields
+        .keys()
+        .find(|key| !["name", "auto", "override_level", "override_kelvin"].contains(&key.as_str()))
+    {
         return Err(invalid(&format!(
-            "{key}は使えません。name・auto・override_level・override_kelvin・scheduleを送ってください"
+            "{key}は使えません。name・auto・override_level・override_kelvinを送ってください"
         )));
     }
     let name = fields
@@ -1792,32 +1865,6 @@ fn label_input(input: &serde_json::Value) -> ApiResult<LabelInput> {
     if auto && level.is_some() {
         return Err(invalid("上書きの値を持つlabelは自動調光に連動できません"));
     }
-    let bad_schedule = || {
-        invalid(
-            "scheduleは [{\"time\": \"00:00\", \"on\": true}, …] の形で、時刻を重ねずに送ってください",
-        )
-    };
-    let mut schedule = Vec::new();
-    for entry in fields
-        .get("schedule")
-        .map(|s| s.as_array().ok_or_else(bad_schedule))
-        .transpose()?
-        .into_iter()
-        .flatten()
-    {
-        let minute = entry["time"].as_str().and_then(schedule::minute_of);
-        let (Some(minute), Some(on), Some(2)) = (
-            minute,
-            entry["on"].as_bool(),
-            entry.as_object().map(serde_json::Map::len),
-        ) else {
-            return Err(bad_schedule());
-        };
-        if schedule.iter().any(|(m, _)| *m == minute) {
-            return Err(bad_schedule());
-        }
-        schedule.push((minute, on));
-    }
     Ok(LabelInput {
         name,
         traits: schedule::Label {
@@ -1826,7 +1873,6 @@ fn label_input(input: &serde_json::Value) -> ApiResult<LabelInput> {
             override_kelvin: kelvin.and_then(|v| u16::try_from(v).ok()),
             on: None,
         },
-        schedule,
     })
 }
 
@@ -1859,53 +1905,58 @@ fn save_label(db: &Connection, id: Option<i64>, input: &LabelInput) -> ApiResult
             id.unwrap_or_else(|| db.last_insert_rowid())
         }
     };
-    db.execute("DELETE FROM label_schedules WHERE label_id = ?1", [id])?;
-    for (minute, on) in &input.schedule {
-        db.execute(
-            "INSERT INTO label_schedules (label_id, minute, \"on\") VALUES (?1, ?2, ?3)",
-            params![id, minute, on],
-        )?;
-    }
     Ok(id)
 }
 
-async fn list_labels(State(db): State<Db>) -> ApiResult<Json<Vec<Label>>> {
-    Ok(Json(labels(&db.db.lock().expect(UNPOISONED))?))
+async fn list_labels(State(state): State<Db>) -> ApiResult<Json<Vec<Label>>> {
+    let mut found = labels(&state.db.lock().expect(UNPOISONED))?;
+    let schedules = state.config.lock().expect(UNPOISONED).schedules.clone();
+    attach_schedules(&mut found, &schedules);
+    Ok(Json(found))
 }
 
 async fn create_label(
-    State(db): State<Db>,
+    State(state): State<Db>,
     Json(input): Json<serde_json::Value>,
 ) -> ApiResult<(StatusCode, Json<Label>)> {
     let input = label_input(&input)?;
-    let db = db.db.lock().expect(UNPOISONED);
-    let id = save_label(&db, None, &input)?;
-    Ok((StatusCode::CREATED, Json(find_label(&db, id)?)))
+    let mut label = {
+        let db = state.db.lock().expect(UNPOISONED);
+        let id = save_label(&db, None, &input)?;
+        find_label(&db, id)?
+    };
+    let schedules = state.config.lock().expect(UNPOISONED).schedules.clone();
+    label.schedule = schedules_for(&label.name, &schedules);
+    Ok((StatusCode::CREATED, Json(label)))
 }
 
 /// Merges the given fields into the label; `null` takes its override away.
 async fn update_label(
-    State(db): State<Db>,
+    State(state): State<Db>,
     Path(id): Path<i64>,
     Json(input): Json<serde_json::Value>,
 ) -> ApiResult<Json<Label>> {
-    let db = db.db.lock().expect(UNPOISONED);
-    let label = find_label(&db, id)?;
-    let mut merged = json!(label.traits);
-    merged["name"] = json!(label.name);
-    merged["schedule"] = json!(label.schedule);
-    if let Some(map) = merged.as_object_mut() {
-        map.remove("on");
-    }
-    if let Some(fields) = input.as_object() {
-        for (key, value) in fields {
-            merged[key] = value.clone();
+    let mut saved = {
+        let db = state.db.lock().expect(UNPOISONED);
+        let label = find_label(&db, id)?;
+        let mut merged = json!(label.traits);
+        merged["name"] = json!(label.name);
+        if let Some(map) = merged.as_object_mut() {
+            map.remove("on");
         }
-    } else {
-        merged = input;
-    }
-    save_label(&db, Some(id), &label_input(&merged)?)?;
-    Ok(Json(find_label(&db, id)?))
+        if let Some(fields) = input.as_object() {
+            for (key, value) in fields {
+                merged[key] = value.clone();
+            }
+        } else {
+            merged = input;
+        }
+        save_label(&db, Some(id), &label_input(&merged)?)?;
+        find_label(&db, id)?
+    };
+    let schedules = state.config.lock().expect(UNPOISONED).schedules.clone();
+    saved.schedule = schedules_for(&saved.name, &schedules);
+    Ok(Json(saved))
 }
 
 /// Deletes the label; its devices keep their other labels.
@@ -2797,7 +2848,8 @@ async fn light_states(State(state): State<Db>) -> ApiResult<Json<serde_json::Val
 async fn lights_on(State(state): State<Db>) -> ApiResult<Json<serde_json::Value>> {
     let deadline = link::budget();
     let (response, switched) = switch_lights(&state, true, deadline).await?;
-    if load::<schedule::Settings>(&state.db.lock().expect(UNPOISONED), SCHEDULE)?.enabled {
+    let enabled = !state.config.lock().expect(UNPOISONED).lights.is_empty();
+    if enabled {
         adjust(
             &state,
             (state.clock)(),
@@ -2936,7 +2988,8 @@ async fn run_schedules(state: &AppState, unix: i64) {
         *last = Some(minute);
         minutes
     };
-    let due = due_schedules(&state.db.lock().expect(UNPOISONED), minutes);
+    let schedules = state.config.lock().expect(UNPOISONED).schedules.clone();
+    let due = due_schedules(&state.db.lock().expect(UNPOISONED), &schedules, minutes);
     // A label due more than once in the minutes caught up goes straight to its last switch,
     // rather than on and off again.
     let mut by_label: Vec<(i64, bool)> = Vec::new();
@@ -3016,17 +3069,37 @@ fn keep_last_schedule(state: &AppState, minute: i64) {
 /// The label switches of `minutes`, by label and in their minutes' order.
 fn due_schedules(
     db: &Connection,
+    schedules: &[schedule::TimedSwitch],
     minutes: std::ops::RangeInclusive<i64>,
 ) -> rusqlite::Result<Vec<(i64, bool)>> {
-    let mut statement = db.prepare(
-        "SELECT label_id, \"on\" FROM label_schedules WHERE minute = ?1 ORDER BY label_id",
-    )?;
+    if schedules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare("SELECT id, name FROM labels")?;
+    let mut ids_by_name = HashMap::new();
+    for row in statement.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (id, name) = row?;
+        ids_by_name.insert(name, id);
+    }
     let mut due = Vec::new();
     for minute in minutes {
         let (_, at) = schedule::local(minute * 60);
-        for row in statement.query_map([at], |row| Ok((row.get(0)?, row.get(1)?)))? {
-            due.push(row?);
+        let mut at_minute = Vec::new();
+        for entry in schedules.iter().filter(|s| s.minute == at) {
+            if let Some(&id) = ids_by_name.get(&entry.label) {
+                at_minute.push((id, entry.on));
+            } else {
+                tracing::warn!(
+                    label = %entry.label,
+                    at = %schedule::clock(at),
+                    "scheduled label not found in ledger"
+                );
+            }
         }
+        at_minute.sort_by_key(|&(id, _)| id);
+        due.extend(at_minute);
     }
     Ok(due)
 }
@@ -3150,9 +3223,9 @@ async fn switch_label_among(
     switch.report(state, action, run)
 }
 
-/// What a label's switch needs: the ledger and labels as they were, the label and its devices.
+/// What a label's switch needs: the light curve, ledger and labels as they were, the label and its devices.
 struct LabelSwitch<'a> {
-    settings: schedule::Settings,
+    lights: Vec<schedule::Keyframe>,
     devices: Vec<Device>,
     labels: Vec<Label>,
     label: Label,
@@ -3176,13 +3249,10 @@ fn key(light: &matter::Light) -> (u64, u16) {
 
 impl<'a> LabelSwitch<'a> {
     fn load(state: &AppState, id: i64, only: Option<&'a [(u64, u16)]>) -> ApiResult<Self> {
-        let (settings, devices, labels) = {
+        let lights = state.config.lock().expect(UNPOISONED).lights.clone();
+        let (devices, labels) = {
             let db = state.db.lock().expect(UNPOISONED);
-            (
-                load::<schedule::Settings>(&db, SCHEDULE)?,
-                ledger(&db)?,
-                labels(&db)?,
-            )
+            (ledger(&db)?, labels(&db)?)
         };
         let label = labels
             .iter()
@@ -3202,7 +3272,7 @@ impl<'a> LabelSwitch<'a> {
             ));
         }
         Ok(Self {
-            settings,
+            lights,
             devices,
             labels,
             label,
@@ -3327,7 +3397,7 @@ impl<'a> LabelSwitch<'a> {
             on.contains(&key(light))
                 && self.rule(&switched.nodes, light, &after) == schedule::Rule::Auto
         });
-        if adjusted && self.settings.enabled {
+        if adjusted && !self.lights.is_empty() {
             adjust(state, (state.clock)(), "label_on", Some(&on), deadline).await;
         }
         Ok(LabelRun {
@@ -3412,27 +3482,31 @@ impl<'a> LabelSwitch<'a> {
             .filter(|(light, _)| self.rule(&switched.nodes, light, &after) == schedule::Rule::Auto)
             .map(|(light, _)| key(light))
             .collect();
-        let tuned = if auto.is_empty() {
+        let tuned = if auto.is_empty() || self.lights.is_empty() {
             Ok(None)
         } else {
             let (day, minute) = schedule::local((state.clock)());
             let home = load::<outside::Location>(&state.db.lock().expect(UNPOISONED), LOCATION)?;
-            let goal = schedule::target(
+            let goal = schedule::target_from(
                 minute,
                 schedule::sun_times(day, home.latitude, home.longitude),
-                &self.settings,
+                &self.lights,
             );
-            matter::tune(url, deadline, &[], 0, |nodes, light| {
-                if auto.contains(&key(light))
-                    && self.rule(nodes, light, &after) == schedule::Rule::Auto
-                {
-                    Ok(schedule::fit(goal.0, goal.1, light))
-                } else {
-                    Err(schedule::Skip::Unchanged)
-                }
-            })
-            .await
-            .map(Some)
+            if let Some(goal) = goal {
+                matter::tune(url, deadline, &[], 0, |nodes, light| {
+                    if auto.contains(&key(light))
+                        && self.rule(nodes, light, &after) == schedule::Rule::Auto
+                    {
+                        Ok(schedule::fit(goal.0, goal.1, light))
+                    } else {
+                        Err(schedule::Skip::Unchanged)
+                    }
+                })
+                .await
+                .map(Some)
+            } else {
+                Ok(None)
+            }
         };
         let results = switched
             .results
@@ -3719,7 +3793,6 @@ async fn switch_lights(
     Ok((response, on_now))
 }
 
-const SCHEDULE: &str = "light_schedule";
 /// The last minute, in Unix minutes, whose label schedules were sent, kept across restarts.
 const SCHEDULE_LAST: &str = "label_schedule_last";
 
@@ -3745,8 +3818,8 @@ fn store<T: Serialize>(db: &Connection, key: &str, value: &T) -> rusqlite::Resul
 
 /// Adjusts every light that is on under an auto label that is not off to the values
 /// for `unix`, and records the run: nothing is written to a light held by an override,
-/// under no auto label or only under auto labels that are off, nor while the schedule
-/// is disabled, nor what was already sent unless `switched_on` holds the light: just
+/// under no auto label or only under auto labels that are off, nor while no light curve
+/// is configured, nor what was already sent unless `switched_on` holds the light: just
 /// switched on, it gets all values.
 async fn adjust(
     state: &AppState,
@@ -3755,36 +3828,38 @@ async fn adjust(
     switched_on: Option<&[(u64, u16)]>,
     deadline: tokio::time::Instant,
 ) {
+    let keyframes = state.config.lock().expect(UNPOISONED).lights.clone();
     let loaded = {
         let db = state.db.lock().expect(UNPOISONED);
-        load::<schedule::Settings>(&db, SCHEDULE).and_then(|settings| {
-            Ok((
-                settings,
+        (|| {
+            Ok::<_, rusqlite::Error>((
                 ledger(&db)?,
                 labels(&db)?,
                 load::<outside::Location>(&db, LOCATION)?,
             ))
-        })
+        })()
     };
     let (day, minute) = schedule::local(unix);
     let mut run = json!({ "at": schedule::timestamp(unix), "trigger": trigger, "commands": 0 });
     let result = match (&loaded, &state.matter_url) {
         (Err(error), _) => Err(error.to_string()),
         (_, None) => Err("MATTER_SERVER_URL is not set".into()),
-        (Ok((settings, devices, labels, home)), Some(url)) => {
+        (Ok((devices, labels, home)), Some(url)) => {
             let sun = schedule::sun_times(day, home.latitude, home.longitude);
-            let goal = schedule::target(minute, sun, settings);
+            let goal = schedule::target_from(minute, sun, &keyframes);
             run["sunrise"] = json!(schedule::clock(sun.0));
             run["sunset"] = json!(schedule::clock(sun.1));
-            run["level"] = json!(goal.0);
-            run["kelvin"] = json!(goal.1);
+            if let Some((level, kelvin)) = goal {
+                run["level"] = json!(level);
+                run["kelvin"] = json!(kelvin);
+            }
             let sent = state.sent.lock().expect(UNPOISONED).clone();
             let goal_of = |nodes: &[serde_json::Value], light: &matter::Light| {
                 let labels = labels_of(devices, nodes, light, labels);
                 let rule = schedule::rule(labels.iter().map(|l| &l.traits));
                 let names: Vec<_> = labels.iter().map(|l| l.name.clone()).collect();
                 let target = match rule {
-                    schedule::Rule::Fixed(level, kelvin) => (level, kelvin),
+                    schedule::Rule::Fixed(level, kelvin) => Some((level, kelvin)),
                     _ => goal,
                 };
                 (names, rule, target)
@@ -3810,7 +3885,10 @@ async fn adjust(
                         schedule::Rule::Fixed(..) => Err(schedule::Skip::Overridden),
                         schedule::Rule::AutoOff => Err(schedule::Skip::AllOff),
                         schedule::Rule::Manual => Err(schedule::Skip::Manual),
-                        schedule::Rule::Auto => schedule::plan(light, settings, goal, last),
+                        schedule::Rule::Auto => match goal {
+                            Some(goal) => schedule::plan(light, true, goal, last),
+                            None => Err(schedule::Skip::Disabled),
+                        },
                     }
                 },
             )
@@ -3828,7 +3906,7 @@ async fn adjust(
     };
     match result {
         Ok((tuned, goals)) => {
-            let devices = loaded.map(|(_, devices, _, _)| devices).unwrap_or_default();
+            let devices = loaded.map(|(devices, _, _)| devices).unwrap_or_default();
             let entries = adjusted(state, &devices, &tuned, goals);
             let sent = entries.iter().filter(|e| e["decision"] == "sent").count();
             tracing::info!(trigger, commands = tuned.commands, sent, "lights adjusted");
@@ -3846,13 +3924,15 @@ async fn adjust(
     runs.truncate(RUNS_KEPT);
 }
 
+type AdjustedGoal = (Vec<String>, schedule::Rule, Option<(u8, u16)>);
+
 /// Each light of an adjustment as its run records it: name, labels, goal and decision, with
 /// the values sent remembered.
 fn adjusted(
     state: &AppState,
     devices: &[Device],
     tuned: &matter::Tuned,
-    goals: Vec<(Vec<String>, schedule::Rule, (u8, u16))>,
+    goals: Vec<AdjustedGoal>,
 ) -> Vec<serde_json::Value> {
     let lights: Vec<_> = tuned.lights.iter().map(|(l, _)| l.clone()).collect();
     let (names, _) = match_ledger(devices, &tuned.nodes, &lights);
@@ -3868,8 +3948,8 @@ fn adjusted(
                 "endpoint": light.endpoint,
                 "name": name,
                 "labels": labels,
-                "target_level": goal.0,
-                "target_kelvin": goal.1,
+                "target_level": goal.map(|g| g.0),
+                "target_kelvin": goal.map(|g| g.1),
             });
             entry["decision"] = decide(&mut memory, light, decision, &mut entry);
             entry
@@ -3930,12 +4010,18 @@ struct LabelledDevice {
     name: String,
 }
 
-/// The schedule's settings, each label with its devices and the latest runs.
+/// The light curve keyframes from configuration, each label with its devices, and the latest runs.
 async fn get_schedule(State(state): State<Db>) -> ApiResult<Json<serde_json::Value>> {
-    let (settings, labels) = {
+    let (keyframes, schedules) = {
+        let config = state.config.lock().expect(UNPOISONED);
+        (config.lights.clone(), config.schedules.clone())
+    };
+    let labels = {
         let db = state.db.lock().expect(UNPOISONED);
         let devices = ledger(&db)?;
-        let labels: Vec<_> = labels(&db)?
+        let mut found = labels(&db)?;
+        attach_schedules(&mut found, &schedules);
+        found
             .into_iter()
             .map(|label| {
                 let mut entry = json!(label);
@@ -3951,8 +4037,7 @@ async fn get_schedule(State(state): State<Db>) -> ApiResult<Json<serde_json::Val
                 );
                 entry
             })
-            .collect();
-        (load::<schedule::Settings>(&db, SCHEDULE)?, labels)
+            .collect::<Vec<_>>()
     };
     let runs: Vec<_> = state
         .runs
@@ -3962,35 +4047,11 @@ async fn get_schedule(State(state): State<Db>) -> ApiResult<Json<serde_json::Val
         .cloned()
         .collect();
     Ok(Json(json!({
-        "settings": settings,
+        "enabled": !keyframes.is_empty(),
+        "keyframes": keyframes,
         "labels": labels,
         "runs": runs,
     })))
-}
-
-/// Merges the given fields into the schedule's settings.
-async fn update_schedule(
-    State(state): State<Db>,
-    Json(input): Json<serde_json::Value>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let invalid = |message: String| ApiError(StatusCode::BAD_REQUEST, "invalid_schedule", message);
-    {
-        let db = state.db.lock().expect(UNPOISONED);
-        let mut settings = json!(load::<schedule::Settings>(&db, SCHEDULE)?);
-        let fields = input
-            .as_object()
-            .ok_or_else(|| invalid("設定はJSONのオブジェクトで送ってください".into()))?;
-        for (key, value) in fields {
-            settings[key] = value.clone();
-        }
-        let settings: schedule::Settings =
-            serde_json::from_value(settings).map_err(|e| invalid(e.to_string()))?;
-        if let Some(message) = settings.invalid() {
-            return Err(invalid(message.into()));
-        }
-        store(&db, SCHEDULE, &settings)?;
-    }
-    get_schedule(State(state)).await
 }
 
 /// The ledger's sensors switched off: they drive no air conditioner.
@@ -4264,9 +4325,10 @@ async fn adjust_aircon(
     done
 }
 
-/// What a run reads before driving the air conditioners: the ledger, the sensors, and
-/// matterjs-server with its nodes.
+/// What a run reads before driving the air conditioners: the configured rules, the ledger,
+/// the sensors, and matterjs-server with its nodes.
 struct AirconHome<'a> {
+    rules: BTreeMap<String, aircon::Rule>,
     devices: Vec<Device>,
     sensors: Sensors,
     /// The air conditioners switched off by hand, by ledger id.
@@ -4276,6 +4338,7 @@ struct AirconHome<'a> {
 }
 
 async fn aircon_home(state: &AppState, unix: i64) -> Result<AirconHome<'_>, String> {
+    let rules = state.config.lock().expect(UNPOISONED).aircon.clone();
     let (devices, sensors, held) = {
         let db = state.db.lock().expect(UNPOISONED);
         let loaded = (|| {
@@ -4295,6 +4358,7 @@ async fn aircon_home(state: &AppState, unix: i64) -> Result<AirconHome<'_>, Stri
         .await
         .map_err(|fault| fault.to_string())?;
     Ok(AirconHome {
+        rules,
         devices,
         sensors,
         held,
@@ -4304,7 +4368,7 @@ async fn aircon_home(state: &AppState, unix: i64) -> Result<AirconHome<'_>, Stri
 }
 
 /// What became of one air conditioner's run, as its sensor decides: `sent`, `unchanged`,
-/// `no_reading`, `no_response` or `refused`; `held` while it is switched off by hand.
+/// `disabled`, `no_reading`, `no_response` or `refused`; `held` while it is switched off by hand.
 async fn drive_aircon(
     home: &AirconHome<'_>,
     aircon: &Device,
@@ -4312,6 +4376,11 @@ async fn drive_aircon(
     run: &mut serde_json::Value,
 ) -> Result<&'static str, String> {
     let nodes = &home.nodes;
+    let label_names: Vec<&str> = aircon.labels.iter().map(|l| l.name.as_str()).collect();
+    let Some(rule) = aircon::rule_for(&home.rules, &label_names) else {
+        run["reason"] = json!("自動運転の設定が無いため、変えない");
+        return Ok("disabled");
+    };
     if home.held.contains(&aircon.id) {
         run["reason"] = json!("切ってあるため、入れるまで自動では動かしません");
         return Ok("held");
@@ -4324,7 +4393,7 @@ async fn drive_aircon(
     run["temperature"] = json!(sensor.temperature);
     run["humidity"] = json!(sensor.humidity);
     let running = running(nodes, node, endpoint).ok_or("the air conditioner's state is unknown")?;
-    let decision = aircon::decide(sensor.temperature, running);
+    let decision = aircon::decide(sensor.temperature, running, rule);
     run["reason"] = json!(decision.why.to_string());
     run["command"] = json!(decision.send);
     let Some(command) = decision.send else {
@@ -4400,6 +4469,7 @@ async fn get_aircon(State(state): State<Db>) -> ApiResult<Json<serde_json::Value
             )?,
         )
     };
+    let rules = state.config.lock().expect(UNPOISONED).aircon.clone();
     let mut views = Vec::new();
     if let Some(url) = &state.matter_url {
         match matter::fetch_nodes(url, link::budget()).await {
@@ -4417,6 +4487,9 @@ async fn get_aircon(State(state): State<Db>) -> ApiResult<Json<serde_json::Value
                     #[allow(clippy::cast_precision_loss, reason = "0.01℃ steps of 16–32℃")]
                     let setpoint = at(setpoint).as_i64().map(|c| c as f64 / 100.0);
                     let driver = sensor_for(found, &devices, &nodes, &sensors);
+                    let label_names: Vec<&str> =
+                        found.labels.iter().map(|l| l.name.as_str()).collect();
+                    let rule = aircon::rule_for(&rules, &label_names);
                     views.push(json!({
                         "id": found.id,
                         "name": found.name,
@@ -4432,6 +4505,7 @@ async fn get_aircon(State(state): State<Db>) -> ApiResult<Json<serde_json::Value
                             _ => None,
                         },
                         "setpoint": setpoint,
+                        "rule": rule,
                         "sensor": driver.as_ref().map(|d| json!({ "id": d.id, "name": d.name })),
                         "reading": driver.as_ref().map(|d| json!({
                             "temperature": d.temperature,
@@ -4564,8 +4638,6 @@ async fn update_location(
     get_location(State(state)).await
 }
 
-/// The routines' YAML document, kept as it was written.
-const SCENES: &str = "scenes";
 /// The phones whose place a routine's `near` step takes.
 const PHONES: &str = "phones";
 
@@ -4577,8 +4649,62 @@ struct Phone {
     registered_at: i64,
 }
 
-fn scenes_yaml(db: &Connection) -> rusqlite::Result<String> {
-    Ok(load::<Option<String>>(db, SCENES)?.unwrap_or_else(|| scene::DEFAULT.to_owned()))
+fn reload_config_from_disk(state: &AppState) -> Result<config::Config, String> {
+    let Some(path) = state.config_path.as_deref() else {
+        return Err("設定ファイルが指定されていないため再読み込みできません".into());
+    };
+    let loaded = config::load(path)?;
+    *state.config.lock().expect(UNPOISONED) = loaded.clone();
+    tracing::info!(
+        path = %path.display(),
+        aircon = loaded.aircon.len(),
+        lights = loaded.lights.len(),
+        schedules = loaded.schedules.len(),
+        scenes = loaded.scenes.len(),
+        "config reloaded"
+    );
+    Ok(loaded)
+}
+
+/// The active YAML configuration and parsed automation rules.
+async fn get_config(State(state): State<Db>) -> Json<serde_json::Value> {
+    let config = state.config.lock().expect(UNPOISONED).clone();
+    let scenes: Vec<_> = config
+        .scenes
+        .iter()
+        .map(|scene| {
+            let steps: Vec<String> = scene.steps.iter().map(ToString::to_string).collect();
+            json!({ "name": scene.name, "steps": steps })
+        })
+        .collect();
+    Json(json!({
+        "configured": state.config_path.is_some(),
+        "yaml": config.yaml,
+        "aircon": config.aircon,
+        "lights": config.lights,
+        "schedules": config.schedules,
+        "scenes": scenes,
+    }))
+}
+
+/// Reloads the YAML configuration file from disk, keeping the previous rules on error.
+async fn reload_config(State(state): State<Db>) -> ApiResult<Json<serde_json::Value>> {
+    if state.config_path.is_none() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "config_not_configured",
+            "設定ファイルが指定されていないため再読み込みできません".into(),
+        ));
+    }
+    let loaded = reload_config_from_disk(&state)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "invalid_config", e))?;
+    Ok(Json(json!({
+        "reloaded": true,
+        "aircon": loaded.aircon.len(),
+        "lights": loaded.lights.len(),
+        "schedules": loaded.schedules.len(),
+        "scenes": loaded.scenes.len(),
+    })))
 }
 
 fn scenes_view(yaml: &str, scenes: &[scene::Scene]) -> serde_json::Value {
@@ -4592,30 +4718,10 @@ fn scenes_view(yaml: &str, scenes: &[scene::Scene]) -> serde_json::Value {
     json!({ "yaml": yaml, "scenes": scenes })
 }
 
-/// The routines as written, and each one's name with its steps a line each.
-async fn get_scenes(State(state): State<Db>) -> ApiResult<Json<serde_json::Value>> {
-    let yaml = scenes_yaml(&state.db.lock().expect(UNPOISONED))?;
-    // A document kept is one that was read; an older home-link's reads as none.
-    let scenes = scene::parse(&yaml).unwrap_or_default();
-    Ok(Json(scenes_view(&yaml, &scenes)))
-}
-
-fn invalid_scenes(message: String) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, "invalid_scenes", message)
-}
-
-/// Replaces the routines with `yaml`, once it reads.
-async fn update_scenes(
-    State(state): State<Db>,
-    Json(input): Json<serde_json::Value>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let yaml = input["yaml"]
-        .as_str()
-        .ok_or_else(|| invalid_scenes("yaml に操作を書いてください".into()))?;
-    let scenes = scene::parse(yaml).map_err(invalid_scenes)?;
-    store(&state.db.lock().expect(UNPOISONED), SCENES, &yaml)?;
-    tracing::info!(scenes = scenes.len(), "scenes written");
-    Ok(Json(scenes_view(yaml, &scenes)))
+/// The routines from the active configuration, and each one's name with its steps a line each.
+async fn get_scenes(State(state): State<Db>) -> Json<serde_json::Value> {
+    let config = state.config.lock().expect(UNPOISONED);
+    Json(scenes_view(&config.yaml, &config.scenes))
 }
 
 /// What a client sends to run a routine: the step to go on from, and from a phone, which one
@@ -4658,15 +4764,21 @@ async fn run_scene(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|peer| peer.0.ip());
-    let yaml = scenes_yaml(&state.db.lock().expect(UNPOISONED))?;
-    let scenes = scene::parse(&yaml).unwrap_or_default();
-    let scene = scenes.iter().find(|s| s.name == name).ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            "scene_not_found",
-            format!("操作の「{name}」がありません"),
-        )
-    })?;
+    let scene = state
+        .config
+        .lock()
+        .expect(UNPOISONED)
+        .scenes
+        .iter()
+        .find(|s| s.name == name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "scene_not_found",
+                format!("操作の「{name}」がありません"),
+            )
+        })?;
     let invalid = || {
         ApiError(
             StatusCode::BAD_REQUEST,

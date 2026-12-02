@@ -1,6 +1,5 @@
 <script lang="ts">
   import ConfirmDelete from "../lib/ConfirmDelete.svelte";
-  import Icon from "../lib/Icon.svelte";
   import {
     deviceName,
     dimming,
@@ -8,7 +7,7 @@
     labelNameError,
     overrideInput,
     percentOf,
-    scheduleInput,
+    scheduleText,
     switchProblem,
     withLabel,
     type Dimming,
@@ -27,12 +26,9 @@
   // Number inputs bind numbers, or null when empty.
   let percent = $state<number | null>(null);
   let kelvin = $state<number | null>(null);
-  let rows = $state<{ key: number; time: string; on: boolean }[]>([]);
-  let nextKey = 0;
   let nameError = $state("");
   let overrideError = $state("");
   let overrideField = $state<"percent" | "kelvin" | "">("");
-  let scheduleError = $state("");
   let error = $state("");
   let switching = $state(false);
   let confirming = $state(false);
@@ -44,7 +40,6 @@
     percent =
       next.override_level === null ? null : percentOf(next.override_level);
     kelvin = next.override_kelvin;
-    rows = next.schedule.map((s) => ({ key: nextKey++, ...s }));
   }
 
   async function load() {
@@ -109,21 +104,6 @@
     overrideError = "";
     overrideField = "";
     void save(input.patch, (m) => (overrideError = m));
-  }
-
-  function saveSchedule() {
-    const input = scheduleInput(rows);
-    if ("error" in input) {
-      scheduleError = input.error;
-      return;
-    }
-    scheduleError = "";
-    void save(input, (m) => (scheduleError = m));
-  }
-
-  function removeRow(key: number) {
-    rows = rows.filter((row) => row.key !== key);
-    saveSchedule();
   }
 
   async function toggle() {
@@ -278,48 +258,11 @@
       </div>
     {/if}
 
-    <fieldset class="field">
-      <legend>スケジュール</legend>
-      <ul class="rows">
-        {#each rows as row, index (row.key)}
-          <li>
-            <input
-              type="time"
-              aria-label={`時刻${index + 1}`}
-              bind:value={row.time}
-              onchange={saveSchedule}
-            />
-            <select
-              aria-label={`操作${index + 1}`}
-              bind:value={row.on}
-              onchange={saveSchedule}
-            >
-              <option value={true}>入</option>
-              <option value={false}>切</option>
-            </select>
-            <button
-              class="icon-btn"
-              type="button"
-              aria-label={`時刻${index + 1}を削除`}
-              onclick={() => removeRow(row.key)}
-            >
-              <Icon name="trash" />
-            </button>
-          </li>
-        {/each}
-      </ul>
-      {#if scheduleError}<p class="field-error" role="alert">
-          {scheduleError}
-        </p>{/if}
-      <button
-        class="btn"
-        type="button"
-        onclick={() =>
-          (rows = [...rows, { key: nextKey++, time: "", on: true }])}
-      >
-        時刻を追加
-      </button>
-    </fieldset>
+    {#if label.schedule.length > 0}
+      <div class="field">
+        <p class="note">スケジュール: {scheduleText(label.schedule)}</p>
+      </div>
+    {/if}
 
     <fieldset class="field">
       <legend>機器</legend>
@@ -386,20 +329,6 @@
 
     .field-error
       grid-column: 1 / -1
-
-  .rows
-    display: flex
-    flex-direction: column
-    gap: var(--sp-2)
-    margin: 0 0 var(--sp-2)
-    padding: 0
-    list-style: none
-
-    li
-      display: grid
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px
-      align-items: center
-      gap: var(--sp-2)
 
   .note
     margin: 0

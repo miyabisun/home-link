@@ -105,18 +105,8 @@ export function labelSummary(label: LabelTraits): string {
   return label.auto ? "自動調光" : "";
 }
 
-export function scheduleInput(
-  rows: Switch[],
-): { schedule: Switch[] } | { error: string } {
-  if (rows.some((row) => !/^\d\d:\d\d$/.test(row.time)))
-    return { error: "時刻を入力" };
-  if (new Set(rows.map((row) => row.time)).size !== rows.length) {
-    return { error: "同じ時刻があります" };
-  }
-  const schedule = rows
-    .map(({ time, on }) => ({ time, on }))
-    .sort((a, b) => a.time.localeCompare(b.time));
-  return { schedule };
+export function scheduleText(rows: Switch[]): string {
+  return rows.map((row) => `${row.time} ${row.on ? "入" : "切"}`).join("・");
 }
 
 export function withLabel(ids: number[], id: number, on: boolean): number[] {

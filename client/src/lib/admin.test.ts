@@ -22,7 +22,7 @@ import {
   registeredDay,
   sceneRunText,
   stepsNote,
-  scheduleInput,
+  scheduleText,
   stateText,
   outageText,
   watchBadge,
@@ -155,31 +155,14 @@ describe("dimming", () => {
 });
 
 describe("schedules", () => {
-  it("sends the rows sorted by time", () => {
+  it("formats configured switches as a single line", () => {
     expect(
-      scheduleInput([
-        { time: "23:30", on: false },
-        { time: "07:00", on: true },
-      ]),
-    ).toEqual({
-      schedule: [
+      scheduleText([
         { time: "07:00", on: true },
         { time: "23:30", on: false },
-      ],
-    });
-    expect(scheduleInput([])).toEqual({ schedule: [] });
-  });
-
-  it("rejects an empty or repeated time", () => {
-    expect(scheduleInput([{ time: "", on: true }])).toEqual({
-      error: "時刻を入力",
-    });
-    expect(
-      scheduleInput([
-        { time: "07:00", on: true },
-        { time: "07:00", on: false },
       ]),
-    ).toEqual({ error: "同じ時刻があります" });
+    ).toBe("07:00 入・23:30 切");
+    expect(scheduleText([])).toBe("");
   });
 });
 

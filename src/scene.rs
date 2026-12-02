@@ -10,27 +10,6 @@ use serde_norway::Value;
 
 use crate::sesame;
 
-/// The routines of a home that has written none: the four names, the door only.
-pub const DEFAULT: &str = "\
-# 操作ごとに、上から順に実行するステップを書く。
-#   - on: <label>          labelを入れる
-#   - off: <label>         labelを切る
-#   - door: lock           玄関を施錠する（unlock で解錠）
-#   - sleep: <PC>          PCをスリープさせる（wake で起こす）
-#   - http: POST <URL>     HTTPの要求を送る（body: にJSONを書ける）
-#   - near: 100            登録した電話が自宅から100m以内に入るまで、ここで待つ
-#     wait: 30             待つ時間（分）。過ぎたら残りは実行しない
-おやすみ:
-  - door: lock
-おはよう: []
-外出:
-  - door: lock
-帰宅:
-  - near: 100
-    wait: 30
-  - door: unlock
-";
-
 /// The longest routines document kept, in bytes.
 pub const MAX_BYTES: usize = 16 * 1024;
 /// How long a phone waits at a `near` step that names no `wait`, in minutes.
@@ -110,6 +89,14 @@ pub fn parse(yaml: &str) -> Result<Vec<Scene>, String> {
         Value::Mapping(routines) => routines,
         _ => return Err("操作の名前と、そのステップの並びを書いてください".into()),
     };
+    parse_mapping(&routines)
+}
+
+/// Parses routines from an already-parsed YAML mapping (`<name>: [steps...]`).
+///
+/// # Errors
+/// What is wrong with any routine or step.
+pub fn parse_mapping(routines: &serde_norway::Mapping) -> Result<Vec<Scene>, String> {
     routines
         .iter()
         .map(|(name, steps)| {
@@ -282,22 +269,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_has_the_four_routines_in_order() {
-        let scenes = parse(DEFAULT).unwrap();
-        let names: Vec<&str> = scenes.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["おやすみ", "おはよう", "外出", "帰宅"]);
-        assert_eq!(scenes[0].steps, [Step::Door(sesame::Command::Lock)]);
-        assert_eq!(scenes[1].steps, []);
-        assert_eq!(
-            scenes[3].steps,
-            [
-                Step::Near {
-                    metres: 100.0,
-                    wait: 30
-                },
-                Step::Door(sesame::Command::Unlock)
-            ]
-        );
+    fn empty_yaml_has_no_routines() {
+        assert_eq!(parse(""), Ok(Vec::new()));
+        assert_eq!(parse("{}"), Ok(Vec::new()));
     }
 
     #[test]

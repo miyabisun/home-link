@@ -95,7 +95,7 @@ describe("the devices and the labels", () => {
     ).toBeNull();
   });
 
-  it("labels are created, renamed, dimmed, fixed and scheduled", async () => {
+  it("labels are created, renamed, dimmed, fixed and show configured schedules", async () => {
     const desk = ledgerHome();
     open("/labels");
     const name = await screen.findByRole("textbox", { name: "ラベル名" });
@@ -153,34 +153,29 @@ describe("the devices and the labels", () => {
       }),
     );
 
-    const schedule = () => desk.sent("PATCH /api/labels/1").at(-1);
-    await fireEvent.click(screen.getByRole("button", { name: "時刻を追加" }));
-    await fill(screen.getByLabelText("時刻1"), "07:00");
-    await waitFor(() =>
-      expect(schedule()).toEqual({ schedule: [{ time: "07:00", on: true }] }),
-    );
-    await fireEvent.click(screen.getByRole("button", { name: "時刻を追加" }));
-    await fill(screen.getByLabelText("時刻2"), "23:30");
-    await choose(screen.getByLabelText("操作2"), "切");
-    await waitFor(() =>
-      expect(schedule()).toEqual({
-        schedule: [
-          { time: "07:00", on: true },
-          { time: "23:30", on: false },
-        ],
-      }),
-    );
-    await fireEvent.click(screen.getByRole("button", { name: "時刻1を削除" }));
-    await waitFor(() =>
-      expect(schedule()).toEqual({ schedule: [{ time: "23:30", on: false }] }),
-    );
+    expect(screen.queryByRole("button", { name: "時刻を追加" })).toBeNull();
 
     reload();
     const dimming = await screen.findByLabelText("調光");
     expect((dimming as HTMLSelectElement).value).toBe("fixed");
-    expect((screen.getByLabelText("時刻1") as HTMLInputElement).value).toBe(
-      "23:30",
-    );
+    expect(desk.strays).toEqual([]);
+  });
+
+  it("a label with configured daily schedules shows them read-only", async () => {
+    const desk = ledgerHome([
+      label({
+        id: 1,
+        name: "razor",
+        schedule: [
+          { time: "00:00", on: true },
+          { time: "05:00", on: false },
+        ],
+      }),
+    ]);
+    open("/labels/1");
+    expect(
+      await screen.findByText("スケジュール: 00:00 入・05:00 切"),
+    ).toBeTruthy();
     expect(desk.strays).toEqual([]);
   });
 

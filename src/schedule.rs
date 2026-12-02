@@ -1,4 +1,5 @@
-//! The brightness and colour temperature of lights that are on, every ten minutes.
+//! The brightness and colour temperature of lights that are on, every ten minutes,
+//! driven by time-ordered keyframes loaded from the YAML configuration.
 
 use serde::{Deserialize, Serialize};
 
@@ -6,70 +7,81 @@ use crate::matter::Light;
 
 /// Asia/Tokyo keeps UTC+9 all year.
 const JST: i64 = 9 * 3600;
-/// The evening reaches the night's values at 22:00; the morning starts at sunrise, 05:00 at the earliest.
-const NIGHT_FROM: u32 = 22 * 60;
-const MORNING_FROM: u32 = 5 * 60;
+const DAY_MINUTES: u32 = 24 * 60;
 
-/// The adjustable values; off until the user turns it on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Settings {
-    pub enabled: bool,
-    /// When the morning reaches the day's values, in minutes after midnight.
-    pub morning_end_minute: u32,
-    /// `CurrentLevel` by day and at night, 1–254.
-    pub day_level: u8,
-    pub night_level: u8,
-    /// Warm white at night, cool white by day.
-    pub warm_kelvin: u16,
-    pub cool_kelvin: u16,
-    /// The percentage of the night's level from midnight until the morning starts, 1–100.
-    pub late_night_percent: u8,
+/// When a light keyframe takes effect, as minutes after midnight or solar event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimePoint {
+    Fixed {
+        minute: u32,
+    },
+    Sunrise {
+        earliest: Option<u32>,
+        latest: Option<u32>,
+    },
+    Sunset {
+        earliest: Option<u32>,
+        latest: Option<u32>,
+    },
 }
 
-impl Default for Settings {
-    /// 80% and 40% of 254, 5000 K and 3000 K, the morning ending at 10:00,
-    /// half the night's level after midnight.
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            morning_end_minute: 10 * 60,
-            day_level: 203,
-            night_level: 102,
-            warm_kelvin: 3000,
-            cool_kelvin: 5000,
-            late_night_percent: 50,
+impl TimePoint {
+    /// Resolves this time point to a minute of the day (0..1440) given `(sunrise, sunset)`.
+    #[must_use]
+    pub fn resolve(self, sun: (u32, u32)) -> u32 {
+        let clamp = |mut minute: u32, earliest: Option<u32>, latest: Option<u32>| {
+            if let Some(min) = earliest {
+                minute = minute.max(min);
+            }
+            if let Some(max) = latest {
+                minute = minute.min(max);
+            }
+            minute.min(DAY_MINUTES - 1)
+        };
+        match self {
+            Self::Fixed { minute } => minute.min(DAY_MINUTES - 1),
+            Self::Sunrise { earliest, latest } => clamp(sun.0, earliest, latest),
+            Self::Sunset { earliest, latest } => clamp(sun.1, earliest, latest),
         }
     }
 }
 
-impl Settings {
-    /// Why the settings cannot be used, if they cannot.
-    #[must_use]
-    pub fn invalid(&self) -> Option<&'static str> {
-        if !(1..=254).contains(&self.day_level) || !(1..=254).contains(&self.night_level) {
-            Some("明るさは1〜254で指定してください")
-        } else if !(1000..=10000).contains(&self.warm_kelvin)
-            || !(1000..=10000).contains(&self.cool_kelvin)
-            || self.warm_kelvin > self.cool_kelvin
-        {
-            Some("色温度は1000〜10000Kで、warm_kelvinをcool_kelvin以下にしてください")
-        } else if !(MORNING_FROM + 1..NIGHT_FROM).contains(&self.morning_end_minute) {
-            Some("morning_end_minuteは301〜1319（05:01〜21:59）で指定してください")
-        } else if !(1..=100).contains(&self.late_night_percent) {
-            Some("late_night_percentは1〜100で指定してください")
-        } else {
-            None
-        }
-    }
+/// One time-ordered point in the daily light curve.
+/// Between adjacent keyframes, brightness and colour temperature interpolate linearly unless
+/// the starting keyframe sets `hold: true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub at: TimePoint,
+    /// `CurrentLevel`, 1–254.
+    pub level: u8,
+    /// Colour temperature in kelvin, 1000–10000.
+    pub kelvin: u16,
+    /// Hold this keyframe's values until the next keyframe instead of interpolating.
+    pub hold: bool,
 }
 
-impl Settings {
-    /// The day's level and colour temperature in kelvin.
-    #[must_use]
-    pub fn day(&self) -> (u8, u16) {
-        (self.day_level, self.cool_kelvin)
-    }
+/// One daily label switch scheduled in Asia/Tokyo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimedSwitch {
+    /// Minutes after midnight in Asia/Tokyo, 0–1439.
+    pub minute: u32,
+    /// Name of the label to switch.
+    pub label: String,
+    pub on: bool,
+}
+
+/// Converts a 1–100 percentage to Matter's 1–254 `CurrentLevel`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped into 1..=254 before casting"
+)]
+#[must_use]
+pub fn level_of_percent(percent: u8) -> u8 {
+    (f64::from(percent) * 254.0 / 100.0)
+        .round()
+        .clamp(1.0, 254.0) as u8
 }
 
 /// What a label does to its lights besides switching them.
@@ -227,44 +239,57 @@ pub fn sun_times(day_of_year: u32, latitude: f64, longitude: f64) -> (u32, u32) 
     (minute(noon - 4.0 * ha), minute(noon + 4.0 * ha))
 }
 
-/// The level and colour temperature in kelvin for `minute` of the day, given
-/// `sun` as sunrise and sunset minutes: the night's values rise linearly from
-/// the morning's start to the day's by the morning end, and fall back from
-/// sunset to 22:00. From midnight until the morning starts, the night's level
-/// is scaled by `late_night_percent`, never below 1.
+/// The target `(level, kelvin)` at `minute` of the day from `keyframes`, or `None` when no
+/// keyframes are configured.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "the values are rounded and clamped into range before the casts"
+    reason = "interpolated values stay within their u8/u16 endpoint bounds"
 )]
 #[must_use]
-pub fn target(minute: u32, sun: (u32, u32), settings: &Settings) -> (u8, u16) {
-    let start = sun.0.max(MORNING_FROM);
-    let between = |from: u32, to: u32| f64::from(minute - from) / f64::from(to - from);
-    let day = if minute >= NIGHT_FROM || minute < start {
-        0.0
-    } else if minute < settings.morning_end_minute {
-        between(start, settings.morning_end_minute)
-    } else if minute < sun.1 {
-        1.0
-    } else {
-        1.0 - between(sun.1, NIGHT_FROM)
-    };
-    let lerp = |night: f64, by_day: f64| (night + (by_day - night) * day).round();
-    let night_level = if minute < start {
-        (f64::from(settings.night_level) * f64::from(settings.late_night_percent) / 100.0)
-            .round()
-            .max(1.0)
-    } else {
-        f64::from(settings.night_level)
-    };
-    (
-        lerp(night_level, f64::from(settings.day_level)) as u8,
-        lerp(
-            f64::from(settings.warm_kelvin),
-            f64::from(settings.cool_kelvin),
-        ) as u16,
-    )
+pub fn target_from(minute: u32, sun: (u32, u32), keyframes: &[Keyframe]) -> Option<(u8, u16)> {
+    if keyframes.is_empty() {
+        return None;
+    }
+    let mut points: Vec<(u32, usize, Keyframe)> = keyframes
+        .iter()
+        .enumerate()
+        .map(|(idx, &kf)| (kf.at.resolve(sun), idx, kf))
+        .collect();
+    points.sort_by_key(|&(t, idx, _)| (t, idx));
+
+    let minute = minute.min(DAY_MINUTES - 1);
+    let now = i64::from(minute);
+    let day = i64::from(DAY_MINUTES);
+
+    let (curr_t, curr, next_t, next) =
+        if let Some(pos) = points.iter().rposition(|&(t, _, _)| t <= minute) {
+            let (ct, _, curr) = points[pos];
+            let (nt, next) = if let Some(&(nt, _, next)) = points.get(pos + 1) {
+                (i64::from(nt), next)
+            } else {
+                (i64::from(points[0].0) + day, points[0].2)
+            };
+            (i64::from(ct), curr, nt, next)
+        } else {
+            let (last_t, _, curr) = points[points.len() - 1];
+            let (first_t, _, next) = points[0];
+            (i64::from(last_t) - day, curr, i64::from(first_t), next)
+        };
+
+    if curr.hold || next_t <= curr_t {
+        return Some((curr.level, curr.kelvin));
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "minute spans within 48 hours fit losslessly in f64"
+    )]
+    let ratio = (now - curr_t) as f64 / (next_t - curr_t) as f64;
+    let lerp = |a: f64, b: f64| (a + (b - a) * ratio).round();
+    Some((
+        lerp(f64::from(curr.level), f64::from(next.level)).clamp(1.0, 254.0) as u8,
+        lerp(f64::from(curr.kelvin), f64::from(next.kelvin)).clamp(1000.0, 10000.0) as u16,
+    ))
 }
 
 /// What to send one light; `None` where it does not support the control.
@@ -339,7 +364,7 @@ const MIREDS_SLACK: u16 = 5;
 /// The reason the light is left alone.
 pub fn plan(
     light: &Light,
-    settings: &Settings,
+    enabled: bool,
     goal: (u8, u16),
     last: Option<Target>,
 ) -> Result<Target, Skip> {
@@ -365,7 +390,7 @@ pub fn plan(
         level: target.level.filter(|v| last.level != Some(*v)),
         mireds: target.mireds.filter(|v| last.mireds != Some(*v)),
     };
-    if !settings.enabled {
+    if !enabled {
         Err(Skip::Disabled)
     } else if !light.reachable {
         Err(Skip::NoResponse)
@@ -392,13 +417,51 @@ mod tests {
         actual.abs_diff(expected) <= 3
     }
 
+    fn sample_curve() -> Vec<Keyframe> {
+        vec![
+            Keyframe {
+                at: TimePoint::Fixed { minute: at(0, 0) },
+                level: 26,
+                kelvin: 2700,
+                hold: true,
+            },
+            Keyframe {
+                at: TimePoint::Sunrise {
+                    earliest: Some(at(5, 0)),
+                    latest: None,
+                },
+                level: 51,
+                kelvin: 2700,
+                hold: false,
+            },
+            Keyframe {
+                at: TimePoint::Fixed { minute: at(10, 0) },
+                level: 203,
+                kelvin: 5000,
+                hold: false,
+            },
+            Keyframe {
+                at: TimePoint::Sunset {
+                    earliest: None,
+                    latest: None,
+                },
+                level: 203,
+                kelvin: 5000,
+                hold: false,
+            },
+            Keyframe {
+                at: TimePoint::Fixed { minute: at(22, 0) },
+                level: 51,
+                kelvin: 2700,
+                hold: true,
+            },
+        ]
+    }
+
     #[test]
     fn local_time_is_tokyo_day_of_year_and_minute() {
-        // 2026-10-05T14:00:00Z is 23:00 in Tokyo, day 278.
         assert_eq!(local(1_791_208_800), (278, at(23, 0)));
-        // 2026-12-31T15:30:00Z is 00:30 on 2027-01-01 in Tokyo.
         assert_eq!(local(1_798_731_000), (1, 30));
-        // 2028 is a leap year: 12-31 is day 366.
         assert_eq!(local(1_861_844_400), (366, at(12, 0)));
         assert_eq!(timestamp(1_791_208_800), "2026-10-05T23:00:00+09:00");
         assert_eq!(clock(at(5, 7)), "05:07");
@@ -406,103 +469,91 @@ mod tests {
 
     #[test]
     fn sunrise_and_sunset_in_tokyo_match_the_almanac() {
-        // National Astronomical Observatory of Japan, Tokyo.
-        let (rise, set) = sun_times(278, TOKYO.0, TOKYO.1); // 10-05: 05:39, 17:24
+        let (rise, set) = sun_times(278, TOKYO.0, TOKYO.1);
         assert!(
             near(rise, at(5, 39)) && near(set, at(17, 24)),
             "{rise} {set}"
         );
-        let (rise, set) = sun_times(172, TOKYO.0, TOKYO.1); // 06-21: 04:25, 19:00
+        let (rise, set) = sun_times(172, TOKYO.0, TOKYO.1);
         assert!(
             near(rise, at(4, 25)) && near(set, at(19, 0)),
             "{rise} {set}"
         );
-        let (rise, set) = sun_times(356, TOKYO.0, TOKYO.1); // 12-22: 06:47, 16:32
+        let (rise, set) = sun_times(356, TOKYO.0, TOKYO.1);
         assert!(
             near(rise, at(6, 47)) && near(set, at(16, 32)),
             "{rise} {set}"
         );
-        // Polar night and day do not wrap around.
         assert_eq!(sun_times(356, 80.0, 0.0).0, sun_times(356, 80.0, 0.0).1);
         let (rise, set) = sun_times(172, 80.0, 139.0);
-        assert!(rise < set);
-    }
-
-    fn day() -> Settings {
-        Settings::default()
+        assert!(rise < set, "{rise} {set}");
     }
 
     #[test]
-    fn defaults_are_80_and_40_percent_of_254_and_5000_to_3000_kelvin() {
-        let s = day();
-        assert_eq!((s.day_level, s.night_level), (203, 102));
-        assert_eq!((s.cool_kelvin, s.warm_kelvin), (5000, 3000));
-        assert_eq!(s.morning_end_minute, at(10, 0));
-        assert_eq!(s.late_night_percent, 50);
+    fn empty_keyframes_disables_light_target() {
+        assert_eq!(target_from(at(12, 0), (at(6, 0), at(18, 0)), &[]), None);
     }
 
     #[test]
-    fn night_from_22_until_the_morning_starts_is_dim_and_warm() {
-        let s = day();
-        let sun = (at(5, 39), at(17, 24));
-        assert_eq!(target(at(22, 0), sun, &s), (102, 3000));
-        assert_eq!(target(at(23, 59), sun, &s), (102, 3000));
-        // From midnight the level is halved, the colour kept.
-        assert_eq!(target(at(0, 0), sun, &s), (51, 3000));
-        assert_eq!(target(at(2, 0), sun, &s), (51, 3000));
-        assert_eq!(target(at(5, 38), sun, &s), (51, 3000));
-        // The morning rises from the night's usual values.
-        assert_eq!(target(at(5, 39), sun, &s), (102, 3000));
-        // The evening reaches the night's values at 22:00.
-        assert_eq!(target(at(21, 59), sun, &s).0, 102);
-    }
-
-    #[test]
-    fn mornings_rise_linearly_from_sunrise_to_the_morning_end() {
-        let s = day();
-        let sun = (at(6, 0), at(17, 0));
-        assert_eq!(target(at(5, 59), sun, &s), (51, 3000));
-        assert_eq!(target(at(6, 0), sun, &s), (102, 3000));
-        // Halfway from 06:00 to 10:00.
-        assert_eq!(target(at(8, 0), sun, &s), (153, 4000));
-        assert_eq!(target(at(10, 0), sun, &s), (203, 5000));
-        assert_eq!(target(at(12, 0), sun, &s), (203, 5000));
-        assert_eq!(target(at(16, 59), sun, &s), (203, 5000));
-    }
-
-    #[test]
-    fn mornings_start_at_5_when_the_sun_rises_earlier() {
-        let s = day();
-        let sun = (at(4, 25), at(19, 0));
-        assert_eq!(target(at(4, 30), sun, &s), (51, 3000));
-        assert_eq!(target(at(5, 0), sun, &s), (102, 3000));
-        // A fifth of 05:00 to 10:00.
-        assert_eq!(target(at(6, 0), sun, &s), (122, 3400));
-    }
-
-    #[test]
-    fn evenings_fall_linearly_from_sunset_to_22() {
-        let s = day();
+    fn keyframes_hold_and_interpolate_through_the_day() {
+        let curve = sample_curve();
         let sun = (at(6, 0), at(18, 0));
-        assert_eq!(target(at(18, 0), sun, &s), (203, 5000));
-        // Halfway from 18:00 to 22:00.
-        assert_eq!(target(at(20, 0), sun, &s), (153, 4000));
-        assert_eq!(target(at(21, 0), sun, &s), (127, 3500));
-        assert_eq!(target(at(22, 0), sun, &s), (102, 3000));
+        // Late night holds at (26, 2700) until sunrise.
+        assert_eq!(target_from(at(0, 0), sun, &curve), Some((26, 2700)));
+        assert_eq!(target_from(at(5, 59), sun, &curve), Some((26, 2700)));
+        // Sunrise starts linear ramp to 10:00.
+        assert_eq!(target_from(at(6, 0), sun, &curve), Some((51, 2700)));
+        assert_eq!(target_from(at(8, 0), sun, &curve), Some((127, 3850)));
+        assert_eq!(target_from(at(10, 0), sun, &curve), Some((203, 5000)));
+        // Daytime stays constant between 10:00 and sunset.
+        assert_eq!(target_from(at(14, 0), sun, &curve), Some((203, 5000)));
+        // Sunset ramps down to 22:00.
+        assert_eq!(target_from(at(18, 0), sun, &curve), Some((203, 5000)));
+        assert_eq!(target_from(at(20, 0), sun, &curve), Some((127, 3850)));
+        // Night holds from 22:00 until midnight.
+        assert_eq!(target_from(at(22, 0), sun, &curve), Some((51, 2700)));
+        assert_eq!(target_from(at(23, 59), sun, &curve), Some((51, 2700)));
     }
 
     #[test]
-    fn the_morning_end_is_a_setting() {
-        let s = Settings {
-            morning_end_minute: at(8, 0),
-            ..day()
-        };
-        let sun = (at(6, 0), at(17, 0));
-        assert_eq!(target(at(7, 0), sun, &s), (153, 4000));
-        assert_eq!(target(at(8, 0), sun, &s), (203, 5000));
-        // A sunrise after the morning end jumps to the day's values.
-        assert_eq!(target(at(9, 0), (at(9, 30), at(17, 0)), &s), (51, 3000));
-        assert_eq!(target(at(9, 30), (at(9, 30), at(17, 0)), &s), (203, 5000));
+    fn earliest_and_latest_clamp_solar_events() {
+        let curve = sample_curve();
+        // Early summer sunrise at 04:25 is clamped to 05:00.
+        let sun = (at(4, 25), at(19, 0));
+        assert_eq!(target_from(at(4, 30), sun, &curve), Some((26, 2700)));
+        assert_eq!(target_from(at(5, 0), sun, &curve), Some((51, 2700)));
+        assert_eq!(target_from(at(7, 30), sun, &curve), Some((127, 3850)));
+    }
+
+    #[test]
+    fn wrap_around_before_first_keyframe_uses_previous_day_last_keyframe() {
+        let keyframes = vec![
+            Keyframe {
+                at: TimePoint::Fixed { minute: at(6, 0) },
+                level: 100,
+                kelvin: 3000,
+                hold: false,
+            },
+            Keyframe {
+                at: TimePoint::Fixed { minute: at(18, 0) },
+                level: 200,
+                kelvin: 5000,
+                hold: false,
+            },
+        ];
+        // Halfway between 18:00 yesterday and 06:00 today is 00:00.
+        assert_eq!(
+            target_from(at(0, 0), (at(6, 0), at(18, 0)), &keyframes),
+            Some((150, 4000))
+        );
+    }
+
+    #[test]
+    fn percent_maps_to_matter_level() {
+        assert_eq!(level_of_percent(1), 3);
+        assert_eq!(level_of_percent(20), 51);
+        assert_eq!(level_of_percent(80), 203);
+        assert_eq!(level_of_percent(100), 254);
     }
 
     fn bulb(levels: Option<(u8, u8)>, mireds: Option<(u16, u16)>) -> Light {
@@ -522,7 +573,6 @@ mod tests {
 
     #[test]
     fn targets_fit_each_lights_range() {
-        // T2: 153–370 mired. 2700 K is 370; 2000 K clamps to it, 10000 K to 153.
         let t2 = bulb(Some((1, 254)), Some((153, 370)));
         assert_eq!(
             fit(40, 2700, &t2),
@@ -533,10 +583,8 @@ mod tests {
         );
         assert_eq!(fit(40, 2000, &t2).mireds, Some(370));
         assert_eq!(fit(40, 10000, &t2).mireds, Some(153));
-        // Tapo reports MinLevel 0: level 1 is the lowest sent.
         assert_eq!(fit(0, 5000, &bulb(Some((0, 254)), None)).level, Some(1));
         assert_eq!(fit(254, 5000, &bulb(Some((1, 200)), None)).level, Some(200));
-        // A light without the control gets no value for it.
         assert_eq!(
             fit(40, 5000, &bulb(None, None)),
             Target {
@@ -546,35 +594,22 @@ mod tests {
         );
     }
 
-    fn on() -> Settings {
-        Settings {
-            enabled: true,
-            ..Settings::default()
-        }
-    }
-
     #[test]
     fn disabled_unreachable_and_unsupported_lights_are_left_alone() {
         let t2 = bulb(Some((1, 254)), Some((153, 370)));
         let night = (102, 3000);
-        assert_eq!(
-            plan(&t2, &Settings::default(), night, None),
-            Err(Skip::Disabled)
-        );
+        assert_eq!(plan(&t2, false, night, None), Err(Skip::Disabled));
         let unreachable = Light {
             reachable: false,
             ..t2.clone()
         };
+        assert_eq!(plan(&unreachable, true, night, None), Err(Skip::NoResponse));
         assert_eq!(
-            plan(&unreachable, &on(), night, None),
-            Err(Skip::NoResponse)
-        );
-        assert_eq!(
-            plan(&bulb(None, None), &on(), night, None),
+            plan(&bulb(None, None), true, night, None),
             Err(Skip::Unsupported)
         );
         assert_eq!(
-            plan(&t2, &on(), night, None),
+            plan(&t2, true, night, None),
             Ok(Target {
                 level: Some(102),
                 mireds: Some(333)
@@ -590,18 +625,18 @@ mod tests {
             mireds: Some(333),
         };
         assert_eq!(
-            plan(&t2, &on(), (102, 3000), Some(sent)),
+            plan(&t2, true, (102, 3000), Some(sent)),
             Err(Skip::Unchanged)
         );
         assert_eq!(
-            plan(&t2, &on(), (105, 3000), Some(sent)),
+            plan(&t2, true, (105, 3000), Some(sent)),
             Ok(Target {
                 level: Some(105),
                 mireds: None
             })
         );
         assert_eq!(
-            plan(&t2, &on(), (102, 3100), Some(sent)),
+            plan(&t2, true, (102, 3100), Some(sent)),
             Ok(Target {
                 level: None,
                 mireds: Some(323)
@@ -611,15 +646,12 @@ mod tests {
 
     #[test]
     fn the_minutes_due_are_those_since_the_last_run_up_to_ten() {
-        // The first run, at start-up, takes its own minute alone.
         assert_eq!(minutes_due(None, 100), 100..=100);
         assert_eq!(minutes_due(Some(99), 100), 100..=100);
-        // Minutes a long run held up come after it.
         assert_eq!(minutes_due(Some(97), 100), 98..=100);
         assert_eq!(minutes_due(Some(50), 100), 91..=100);
-        // A minute already run, or one before it, is not run again.
-        assert!(minutes_due(Some(100), 100).is_empty());
-        assert!(minutes_due(Some(101), 100).is_empty());
+        assert!(minutes_due(Some(100), 100).is_empty(), "same minute");
+        assert!(minutes_due(Some(101), 100).is_empty(), "future minute");
     }
 
     #[test]
@@ -633,54 +665,27 @@ mod tests {
             mireds_now,
             ..bulb(Some((1, 254)), Some((153, 370)))
         };
-        // Where it was left, a step off it, or not reported: nothing to send.
         for light in [
             at(Some(102), Some(333)),
             at(Some(104), Some(328)),
             at(None, None),
         ] {
             assert_eq!(
-                plan(&light, &on(), (102, 3000), Some(sent)),
+                plan(&light, true, (102, 3000), Some(sent)),
                 Err(Skip::Unchanged)
             );
         }
-        // Switched off and on at the wall: full and cool again.
         assert_eq!(
-            plan(&at(Some(254), Some(153)), &on(), (102, 3000), Some(sent)),
+            plan(&at(Some(254), Some(153)), true, (102, 3000), Some(sent)),
             Ok(sent)
         );
-        // Only the value that moved.
         assert_eq!(
-            plan(&at(Some(254), Some(333)), &on(), (102, 3000), Some(sent)),
+            plan(&at(Some(254), Some(333)), true, (102, 3000), Some(sent)),
             Ok(Target {
                 level: Some(102),
                 mireds: None
             })
         );
-    }
-
-    #[test]
-    fn after_midnight_each_lights_night_level_is_scaled_by_the_percent() {
-        let s = Settings {
-            night_level: 51,
-            warm_kelvin: 2700,
-            ..day()
-        };
-        let sun = (at(5, 39), at(17, 24));
-        // 25.5 rounds up.
-        assert_eq!(target(at(1, 0), sun, &s), (26, 2700));
-        // 100% leaves the night as it is; the lowest level sent stays 1.
-        let full = Settings {
-            late_night_percent: 100,
-            ..s.clone()
-        };
-        assert_eq!(target(at(1, 0), sun, &full), (51, 2700));
-        let faint = Settings {
-            night_level: 1,
-            late_night_percent: 1,
-            ..s
-        };
-        assert_eq!(target(at(1, 0), sun, &faint), (1, 2700));
     }
 
     fn label(auto: bool, fixed: Option<(u8, u16)>, on: Option<bool>) -> Label {
@@ -701,18 +706,14 @@ mod tests {
         let game_released = label(false, Some((203, 5000)), Some(false));
         let work = label(false, Some((254, 5000)), Some(true));
         let hallway = label(false, None, Some(true));
-        // An override on wins over everything; the first one given wins over another.
         assert_eq!(rule([&ambient, &game]), Rule::Fixed(203, 5000));
         assert_eq!(rule([&work, &game]), Rule::Fixed(254, 5000));
         assert_eq!(rule([&ambient_off, &game]), Rule::Fixed(203, 5000));
-        // An auto label never switched, or on, adjusts; all auto labels off do not.
         assert_eq!(rule([&ambient, &game_released]), Rule::Auto);
         assert_eq!(rule([&ambient_off, &living]), Rule::Auto);
         assert_eq!(rule([&ambient_off]), Rule::AutoOff);
-        // Without an auto label nothing is adjusted.
         assert_eq!(rule([&hallway, &game_released]), Rule::Manual);
         assert_eq!(rule([]), Rule::Manual);
-        // An override never switched on or without both values holds nothing.
         assert_eq!(rule([&label(false, Some((1, 1000)), None)]), Rule::Manual);
         let half = Label {
             override_level: Some(10),
@@ -735,45 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_are_validated() {
-        assert_eq!(Settings::default().invalid(), None);
-        for bad in [
-            Settings {
-                night_level: 0,
-                ..Settings::default()
-            },
-            Settings {
-                day_level: 255,
-                ..Settings::default()
-            },
-            Settings {
-                warm_kelvin: 6000,
-                ..Settings::default()
-            },
-            Settings {
-                morning_end_minute: 5 * 60,
-                ..Settings::default()
-            },
-            Settings {
-                morning_end_minute: 22 * 60,
-                ..Settings::default()
-            },
-            Settings {
-                late_night_percent: 0,
-                ..Settings::default()
-            },
-            Settings {
-                late_night_percent: 101,
-                ..Settings::default()
-            },
-        ] {
-            assert!(bad.invalid().is_some(), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn utc_is_the_time_the_log_lines_carry() {
-        // 2026-10-21 09:17:05 in Tokyo.
         assert_eq!(utc(1_792_541_825), "2026-10-21T00:17:05Z");
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
     }
