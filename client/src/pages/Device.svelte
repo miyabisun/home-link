@@ -3,6 +3,7 @@
   import {
     deviceName,
     deviceNameError,
+    setupCodeText,
     stateText,
     switchesFor,
     withLabel,
@@ -21,6 +22,7 @@
   let nameError = $state("");
   let error = $state("");
   let switching = $state(false);
+  let reconnecting = $state(false);
   let confirming = $state(false);
   let controller: AbortController | undefined;
 
@@ -98,6 +100,19 @@
     switching = false;
   }
 
+  async function reconnect() {
+    if (!device) return;
+    reconnecting = true;
+    error = "";
+    try {
+      const result = await api.reconnectDevice(device.id);
+      device = result.device;
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    reconnecting = false;
+  }
+
   async function remove() {
     if (!device) return;
     await api.deleteDevice(device.id);
@@ -126,11 +141,13 @@
   {:else if device}
     {@const state = stateText(device.state, device.left_fabric)}
     {#if error}<p class="error-banner" role="alert">{error}</p>{/if}
-    {@const details = [device.product_name, device.wifi_ssid].filter(
-      (text) => text && text !== deviceName(device!),
-    )}
-    {#if state || details.length}
-      <p class="meta">
+    {@const details = [
+      device.product_name,
+      device.wifi_ssid,
+      setupCodeText(device.setup_code_kind),
+    ].filter((text) => text && text !== deviceName(device!))}
+    {#if state || details.length || device.state === "no_response"}
+      <div class="meta">
         {#if state}
           <span
             class="badge"
@@ -141,7 +158,17 @@
         {#each details as text (text)}
           <span>{text}</span>
         {/each}
-      </p>
+        {#if device.state === "no_response"}
+          <button
+            class="btn"
+            type="button"
+            disabled={reconnecting}
+            onclick={() => void reconnect()}
+          >
+            {reconnecting ? "再接続中…" : "再接続"}
+          </button>
+        {/if}
+      </div>
     {/if}
 
     <div class="field name-row">

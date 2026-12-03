@@ -47,6 +47,18 @@ export function stateText(
   return null;
 }
 
+export type SetupCodeKind = "qr" | "manual";
+
+/** Short status of the stored onboarding code, shown on the device detail screen. */
+export function setupCodeText(
+  kind: SetupCodeKind | null | undefined,
+): string | null {
+  if (kind === "qr") return "QR保存済み";
+  if (kind === "manual") return "11桁保存済み";
+  if (kind === null) return "コード未保存";
+  return null;
+}
+
 /** Matter's brightness runs 1–254; 254 is 100%. */
 export function percentOf(level: number): number {
   return Math.round((level * 100) / 254);

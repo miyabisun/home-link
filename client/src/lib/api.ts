@@ -9,6 +9,7 @@ import {
   type Outdoor,
   type Place,
   type SceneRun,
+  type SetupCodeKind,
   type Switch,
   type SwitchEntry,
   type WatchLight,
@@ -48,6 +49,8 @@ export interface Device {
   /** Once connected and served no more: it left the fabric. `null` when unknown. */
   left_fabric?: boolean | null;
   left_at?: number | null;
+  /** Kind of the stored Matter setup code: `"qr"`, `"manual"`, or `null` when none is saved. */
+  setup_code_kind?: SetupCodeKind | null;
 }
 
 export interface Modes {
@@ -184,8 +187,16 @@ export const api = {
     ),
   updateDevice: (
     id: number,
-    patch: Partial<{ name: string; label_ids: number[]; ignored: boolean }>,
+    patch: Partial<{
+      name: string;
+      label_ids: number[];
+      ignored: boolean;
+      qr_payload: string;
+      manual_code: string;
+    }>,
   ) => request<Device>("PATCH", `/api/devices/${id}`, patch),
+  reconnectDevice: (id: number) =>
+    request<{ device: Device }>("POST", `/api/devices/${id}/reconnect`),
   deleteDevice: (id: number) => request<null>("DELETE", `/api/devices/${id}`),
   removeLightNode: (node: number) =>
     request<null>("DELETE", `/api/lights/nodes/${node}`),

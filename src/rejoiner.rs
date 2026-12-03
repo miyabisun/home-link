@@ -221,15 +221,22 @@ pub(crate) async fn run(state: &AppState) {
             watch.due(at)
         };
         // A commissioning started from the app or the admin screen has the adapter.
-        let busy = *state.meter.watch_busy().borrow() > 0;
+        let busy =
+            *state.meter.watch_busy().borrow() > 0 || *state.watch_manual_commission().borrow() > 0;
         let Some(device) = rejoin::pick(at, &due, last_ended).filter(|_| !busy) else {
             continue;
         };
         let Some(Ear { radio, .. }) = ear.take() else {
             continue;
         };
-        let result = attempt(state, &radio, &proxy, device).await;
+        let outcome = attempt(state, &radio, &proxy, device).await;
         again = Some((Why::Tried, radio.name().to_owned()));
+        let AttemptOutcome::Done(result) = outcome else {
+            // Do not count yielding as a failure; wait until the manual commissioning finishes.
+            let mut manual = state.watch_manual_commission();
+            let _ = manual.wait_for(|&count| count == 0).await;
+            continue;
+        };
         let ended = (state.clock)();
         last_ended = Some(ended);
         let change = state
@@ -243,10 +250,82 @@ pub(crate) async fn run(state: &AppState) {
     }
 }
 
+/// How long yielding waits for `ble_proxy::serve` to disconnect peripherals and close.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How one rejoin attempt ended.
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptOutcome {
+    Done(Result<(), Reason>),
+    /// Interrupted because a manual commissioning started; the BLE proxy was yielded.
+    Yielded,
+}
+
+/// Completes once at least one manual commissioning is active.
+async fn wait_manual_commissioning(manual: &mut tokio::sync::watch::Receiver<usize>) {
+    if *manual.borrow_and_update() > 0 {
+        return;
+    }
+    while manual.changed().await.is_ok() {
+        if *manual.borrow_and_update() > 0 {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Races a rejoin commissioning against its BLE proxy, adapter loss, and manual commissioning.
+async fn run_attempt(
+    wait: Duration,
+    stop: tokio::sync::oneshot::Sender<()>,
+    serve: impl std::future::Future<Output = Result<(), String>>,
+    work: impl std::future::Future<Output = Result<(), Reason>>,
+    lost: impl std::future::Future<Output = ()>,
+    yielded: impl std::future::Future<Output = ()>,
+) -> AttemptOutcome {
+    let mut stop = Some(stop);
+    let mut finish = || {
+        if let Some(tx) = stop.take() {
+            let _ = tx.send(());
+        }
+    };
+    tokio::pin!(serve, work, lost, yielded);
+    tokio::time::timeout(wait + Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            () = &mut yielded => {
+                finish();
+                let _ = tokio::time::timeout(RELEASE_TIMEOUT, &mut serve).await;
+                AttemptOutcome::Yielded
+            }
+            () = &mut lost => AttemptOutcome::Done(Err(Reason::AdapterLost)),
+            result = &mut work => {
+                finish();
+                let _ = (&mut serve).await;
+                AttemptOutcome::Done(result)
+            }
+            served = &mut serve => if let Err(error) = served {
+                tracing::warn!(%error, "rejoin: no BLE proxy");
+                AttemptOutcome::Done(Err(Reason::NoBluetooth))
+            } else {
+                // matterjs-server answers once its own discovery ends, after the proxy closed.
+                tokio::select! {
+                    biased;
+                    () = &mut yielded => AttemptOutcome::Yielded,
+                    () = &mut lost => AttemptOutcome::Done(Err(Reason::AdapterLost)),
+                    result = &mut work => AttemptOutcome::Done(result),
+                }
+            },
+        }
+    })
+    .await
+    .unwrap_or(AttemptOutcome::Done(Err(Reason::ConnectFailed)))
+}
+
 /// Commissions the light that left as ledger row `device` again with its stored code, over
 /// home-link's BLE proxy at `proxy` on `radio`, within [`ATTEMPT_TIMEOUT`]. The meter's
 /// discovery stops meanwhile when the meter listens on the same adapter.
-async fn attempt(state: &AppState, radio: &Radio, proxy: &str, device: i64) -> Result<(), Reason> {
+async fn attempt(state: &AppState, radio: &Radio, proxy: &str, device: i64) -> AttemptOutcome {
     tracing::info!(
         device_id = device,
         adapter = radio.name(),
@@ -256,7 +335,7 @@ async fn attempt(state: &AppState, radio: &Radio, proxy: &str, device: i64) -> R
     let hold = radio.is_first().await.then(|| state.meter.hold());
     let wait = Duration::from_secs(COMMISSION_WAIT.unsigned_abs());
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
-    let serve = async {
+    let serve = Box::pin(async {
         let open = Duration::from_secs(ATTEMPT_TIMEOUT.unsigned_abs());
         let served = ble_proxy::serve(proxy, radio, async {
             let _ = tokio::time::timeout(open, finished).await;
@@ -264,49 +343,121 @@ async fn attempt(state: &AppState, radio: &Radio, proxy: &str, device: i64) -> R
         .await;
         drop(hold);
         served
-    };
-    let work = async {
-        let result = crate::recommission(state, device, wait).await;
-        let _ = done.send(());
-        result
+    });
+    let work = Box::pin(async {
+        crate::recommission(state, device, wait)
+            .await
             .map(|_| ())
             .map_err(|error| Reason::of_failure(error.1))
-    };
+    });
+    let mut manual = state.watch_manual_commission();
+    let yielded = wait_manual_commissioning(&mut manual);
     // The try ends as soon as the adapter goes; nothing more comes over it.
     let lost = radio.gone();
-    tokio::pin!(serve, work, lost);
-    let result = tokio::time::timeout(wait + Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            () = &mut lost => Err(Reason::AdapterLost),
-            result = &mut work => {
-                let _ = (&mut serve).await;
-                result
-            }
-            served = &mut serve => if let Err(error) = served {
-                tracing::warn!(%error, "rejoin: no BLE proxy");
-                Err(Reason::NoBluetooth)
-            } else {
-                // matterjs-server answers once its own discovery ends, after the proxy closed.
-                tokio::select! {
-                    biased;
-                    () = &mut lost => Err(Reason::AdapterLost),
-                    result = &mut work => result,
-                }
-            },
+    let outcome = run_attempt(wait, done, serve, work, lost, yielded).await;
+    match outcome {
+        AttemptOutcome::Yielded => {
+            tracing::info!(
+                device_id = device,
+                adapter = radio.name(),
+                "rejoin: yielded BLE proxy to manual commissioning"
+            );
+            AttemptOutcome::Yielded
         }
-    })
-    .await
-    .unwrap_or(Err(Reason::ConnectFailed));
-    let result = rejoin::ended(result, radio.present().await);
-    match &result {
-        Ok(()) => tracing::info!(device_id = device, "rejoin: light commissioned again"),
-        Err(reason) => tracing::warn!(
-            device_id = device,
-            adapter = radio.name(),
-            reason = reason.as_str(),
-            "rejoin: not commissioned"
-        ),
+        AttemptOutcome::Done(result) => {
+            let result = rejoin::ended(result, radio.present().await);
+            match &result {
+                Ok(()) => tracing::info!(device_id = device, "rejoin: light commissioned again"),
+                Err(reason) => tracing::warn!(
+                    device_id = device,
+                    adapter = radio.name(),
+                    reason = reason.as_str(),
+                    "rejoin: not commissioned"
+                ),
+            }
+            AttemptOutcome::Done(result)
+        }
     }
-    result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tokio::sync::{oneshot, watch};
+
+    use super::{AttemptOutcome, run_attempt, wait_manual_commissioning};
+    use crate::rejoin::Reason;
+
+    #[tokio::test]
+    async fn manual_commissioning_yields_attempt_and_releases_proxy_first() {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_in_serve = released.clone();
+        let serve = async move {
+            let _ = stop_rx.await;
+            released_in_serve.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let work = std::future::pending::<Result<(), Reason>>();
+        let lost = std::future::pending::<()>();
+        let (manual_tx, mut manual_rx) = watch::channel(0usize);
+        let yielded = wait_manual_commissioning(&mut manual_rx);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = manual_tx.send(1);
+        });
+
+        let outcome =
+            run_attempt(Duration::from_secs(5), stop_tx, serve, work, lost, yielded).await;
+
+        assert_eq!(outcome, AttemptOutcome::Yielded);
+        assert!(
+            released.load(Ordering::SeqCst),
+            "BLE proxy must finish releasing before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_commissioning_yields_even_after_proxy_closed_while_waiting_on_work() {
+        let (stop_tx, _stop_rx) = oneshot::channel::<()>();
+        let serve = async { Ok(()) };
+        let work = std::future::pending::<Result<(), Reason>>();
+        let lost = std::future::pending::<()>();
+        let (manual_tx, mut manual_rx) = watch::channel(0usize);
+        let yielded = wait_manual_commissioning(&mut manual_rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = manual_tx.send(1);
+        });
+
+        let outcome =
+            run_attempt(Duration::from_secs(5), stop_tx, serve, work, lost, yielded).await;
+
+        assert_eq!(outcome, AttemptOutcome::Yielded);
+    }
+
+    #[tokio::test]
+    async fn attempt_completes_normally_when_no_manual_commissioning_arrives() {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let serve = async move {
+            let _ = stop_rx.await;
+            Ok(())
+        };
+        let work = async { Ok(()) };
+        let lost = std::future::pending::<()>();
+        let (_manual_tx, mut manual_rx) = watch::channel(0usize);
+        let yielded = wait_manual_commissioning(&mut manual_rx);
+
+        let outcome =
+            run_attempt(Duration::from_secs(5), stop_tx, serve, work, lost, yielded).await;
+
+        assert_eq!(outcome, AttemptOutcome::Done(Ok(())));
+    }
 }

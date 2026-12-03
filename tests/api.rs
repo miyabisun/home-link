@@ -2735,7 +2735,7 @@ async fn a_code_alone_enters_the_ledger_once() {
         (&json!(false), &device["id"])
     );
 
-    // A manual code carries no vendor or product; the device's QR adds them.
+    // A manual code carries no vendor or product; the device's QR upgrades it and adds them.
     let (status, manual) = scan(&app, json!({ "manual_code": "3497-0112-332" })).await;
     assert_eq!(status, StatusCode::CREATED, "{manual}");
     assert_eq!(
@@ -2757,7 +2757,8 @@ async fn a_code_alone_enters_the_ledger_once() {
     assert!(!list.to_string().contains("042C00"), "{list}");
     let id = manual["device"]["id"].as_i64().unwrap();
     let (_, stored) = call(&app, "GET", &format!("/api/devices/{id}"), None).await;
-    assert_eq!(stored["manual_code"], MANUAL);
+    assert_eq!(stored["qr_payload"], QR);
+    assert!(stored.get("manual_code").is_none());
 
     for (body, code) in [
         (json!({}), "missing_setup_code"),
@@ -8491,4 +8492,346 @@ aircon:
     let (_, view) = call(&app, "GET", "/api/aircon", None).await;
     assert_eq!(view["aircons"][0]["rule"]["cool_to"], 27);
     assert_eq!(view["aircons"][1]["rule"], Value::Null);
+}
+
+#[tokio::test]
+async fn devices_report_setup_code_kind_without_exposing_raw_codes_in_list() {
+    let (app, sql) = ledger_app();
+    let qr = add_device(&app, &sql, json!({ "qr_payload": QR })).await;
+    let manual = add_device(&app, &sql, json!({ "manual_code": MANUAL, "name": "電球" })).await;
+    let none = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": TAPO, "name": "コードなし" }),
+    )
+    .await;
+
+    assert_eq!(qr["setup_code_kind"], "qr");
+    assert_eq!(manual["setup_code_kind"], "manual");
+    assert_eq!(none["setup_code_kind"], Value::Null);
+
+    let (status, devices) = call(&app, "GET", "/api/devices", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let kinds: Vec<_> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["setup_code_kind"].clone())
+        .collect();
+    assert_eq!(kinds, vec![json!("qr"), json!("manual"), Value::Null]);
+    assert!(!devices.to_string().contains("Y.K9042C00"));
+    assert!(!devices.to_string().contains("3497"));
+}
+
+#[tokio::test]
+async fn create_device_upgrades_manual_code_to_matching_qr_without_downgrading_qr() {
+    let app = app();
+    let (status, first) = scan(&app, json!({ "manual_code": MANUAL })).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let id = first["device"]["id"].as_i64().unwrap();
+    assert_eq!(first["device"]["setup_code_kind"], "manual");
+    assert_eq!(first["device"]["vendor_id"], Value::Null);
+
+    // Scanning the matching QR payload upgrades the stored code to MT: and fills VID/PID.
+    let (status, upgraded) = scan(&app, json!({ "qr_payload": QR })).await;
+    assert_eq!(status, StatusCode::OK, "{upgraded}");
+    assert_eq!(upgraded["registered"], false);
+    assert_eq!(upgraded["device"]["id"], id);
+    assert_eq!(upgraded["device"]["setup_code_kind"], "qr");
+    assert_eq!(upgraded["device"]["vendor_id"], 0xFFF1);
+    assert_eq!(upgraded["device"]["product_id"], 0x8000);
+
+    let (_, stored) = call(&app, "GET", &format!("/api/devices/{id}"), None).await;
+    assert_eq!(stored["qr_payload"], QR);
+
+    // Re-entering the manual code keeps the QR payload.
+    let (status, kept) = scan(&app, json!({ "manual_code": MANUAL })).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["device"]["id"], id);
+    assert_eq!(kept["device"]["setup_code_kind"], "qr");
+    let (_, stored) = call(&app, "GET", &format!("/api/devices/{id}"), None).await;
+    assert_eq!(stored["qr_payload"], QR);
+}
+
+#[tokio::test]
+async fn commissioning_overwrites_stale_setup_code_and_upgrades_manual_to_qr() {
+    const EXPIRED: &str = "10482735974";
+
+    // connect_row: merging a scanned permanent QR into a row with an expired temporary code
+    // replaces the expired code with the new QR and populates VID/PID.
+    let (addr, _, _) = fake_matter(
+        server_info(true, false),
+        Commission::Node(tapo_node()),
+        json!({}),
+    )
+    .await;
+    let (db, sql) = ledger();
+    let app = commissioning_app(addr, db);
+    let old = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": TAPO, "name": "キッチン1", "manual_code": EXPIRED }),
+    )
+    .await;
+    let (_, scanned) = scan(&app, json!({ "qr_payload": QR })).await;
+    let (status, body) = connect(&app, &scanned["device"]["id"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], old["id"]);
+    assert_eq!(body["device"]["setup_code_kind"], "qr");
+    assert_eq!(body["device"]["vendor_id"], 0xFFF1);
+    assert_eq!(body["device"]["product_id"], 0x8000);
+    let (_, stored) = call(&app, "GET", &format!("/api/devices/{}", old["id"]), None).await;
+    assert_eq!(stored["qr_payload"], QR);
+
+    // record (POST /api/commission): same-device manual code does not downgrade existing QR.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/commission",
+        Some(json!({ "manual_code": MANUAL, "name": "別名" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], old["id"]);
+    assert_eq!(body["device"]["setup_code_kind"], "qr");
+    let (_, stored) = call(&app, "GET", &format!("/api/devices/{}", old["id"]), None).await;
+    assert_eq!(stored["qr_payload"], QR);
+
+    // record (POST /api/commission): a new successful code with a different SetupKey replaces it.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/commission",
+        Some(json!({ "manual_code": EXPIRED, "name": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], old["id"]);
+    assert_eq!(body["device"]["setup_code_kind"], "manual");
+    let (_, stored) = call(&app, "GET", &format!("/api/devices/{}", old["id"]), None).await;
+    assert_eq!(stored["manual_code"], EXPIRED);
+
+    // record (POST /api/commission): upgrading back to QR fills VID/PID again.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/commission",
+        Some(json!({ "qr_payload": QR, "name": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["setup_code_kind"], "qr");
+    assert_eq!(body["device"]["vendor_id"], 0xFFF1);
+    assert_eq!(body["device"]["product_id"], 0x8000);
+}
+
+#[tokio::test]
+async fn devices_accept_setup_code_registration_and_replacement_via_patch() {
+    const OTHER_MANUAL: &str = "10482735974";
+    let (app, sql) = ledger_app();
+    let first = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Uascent", "serial_number": "S-1", "name": "廊下" }),
+    )
+    .await;
+    let second = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Uascent", "serial_number": "S-2", "name": "玄関" }),
+    )
+    .await;
+    let first_uri = format!("/api/devices/{}", first["id"]);
+    let second_uri = format!("/api/devices/{}", second["id"]);
+
+    // Register a manual code on a codeless device.
+    let (status, updated) = call(
+        &app,
+        "PATCH",
+        &first_uri,
+        Some(json!({ "manual_code": "3497-011-2332" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["setup_code_kind"], "manual");
+    let (_, stored) = call(&app, "GET", &first_uri, None).await;
+    assert_eq!(stored["manual_code"], MANUAL);
+
+    // Replace on the same row with its matching QR payload.
+    let (status, updated) =
+        call(&app, "PATCH", &first_uri, Some(json!({ "qr_payload": QR }))).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["setup_code_kind"], "qr");
+    assert_eq!(updated["vendor_id"], 0xFFF1);
+    assert_eq!(updated["product_id"], 0x8000);
+
+    // Another row claiming the same SetupKey (via QR or manual) is rejected with 409.
+    for body in [
+        json!({ "qr_payload": QR }),
+        json!({ "manual_code": MANUAL }),
+    ] {
+        let (status, error) = call(&app, "PATCH", &second_uri, Some(body)).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::CONFLICT, Some("duplicate_setup_code")),
+            "{error}"
+        );
+    }
+
+    // Replacing with a different manual code clears stale QR VID/PID.
+    let (status, updated) = call(
+        &app,
+        "PATCH",
+        &first_uri,
+        Some(json!({ "manual_code": OTHER_MANUAL })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["setup_code_kind"], "manual");
+    assert_eq!(updated["vendor_id"], Value::Null);
+    assert_eq!(updated["product_id"], Value::Null);
+
+    // Validation errors.
+    for (body, expected) in [
+        (json!({ "qr_payload": "not-a-qr" }), "invalid_qr_payload"),
+        (
+            json!({ "manual_code": "12345678901" }),
+            "invalid_manual_code",
+        ),
+        (
+            json!({ "qr_payload": QR, "manual_code": MANUAL }),
+            "missing_setup_code",
+        ),
+        (json!({ "qr_payload": 123 }), "invalid_device_update"),
+    ] {
+        let (status, error) = call(&app, "PATCH", &first_uri, Some(body)).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(expected)),
+            "{error}"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InterviewMode {
+    Recover,
+    StillOffline,
+    Error,
+    Silent,
+}
+
+async fn fake_interview_server(
+    mode: Arc<Mutex<InterviewMode>>,
+) -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
+    let nodes = Arc::new(Mutex::new(vec![json!({
+        "node_id": 9,
+        "available": false,
+        "attributes": {
+            "0/40/1": "Tapo",
+            "0/40/15": TAPO,
+            "0/40/3": "Smart Bulb",
+        }
+    })]));
+    let commands = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = commands.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::text(server_info(false, false).to_string()))
+                .await
+                .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                seen.lock().unwrap().push(command.clone());
+                let id = command["message_id"].clone();
+                let reply = match command["command"].as_str().unwrap() {
+                    "get_nodes" => {
+                        json!({ "message_id": id, "result": nodes.lock().unwrap().clone() })
+                    }
+                    "interview_node" => match *mode.lock().unwrap() {
+                        InterviewMode::Recover => {
+                            if let Some(node) = nodes.lock().unwrap().first_mut() {
+                                node["available"] = json!(true);
+                            }
+                            json!({ "message_id": id, "result": null })
+                        }
+                        InterviewMode::StillOffline => json!({ "message_id": id, "result": null }),
+                        InterviewMode::Error => json!({
+                            "message_id": id,
+                            "error_code": 1,
+                            "details": "Node 9 is not reachable",
+                        }),
+                        InterviewMode::Silent => continue,
+                    },
+                    other => panic!("unexpected command {other}"),
+                };
+                ws.send(Message::text(reply.to_string())).await.unwrap();
+            }
+        }
+    });
+    (addr, commands)
+}
+
+#[tokio::test]
+async fn reconnect_device_interviews_node_and_reports_outcome() {
+    let mode = Arc::new(Mutex::new(InterviewMode::Recover));
+    let (addr, commands) = fake_interview_server(mode.clone()).await;
+
+    let (db, sql) = ledger();
+    let app = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_reconnect_timeout(Duration::from_millis(200))
+        .router();
+    let bulb = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": TAPO, "name": "寝室" }),
+    )
+    .await;
+    let unconnected = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": "MISSING", "name": "未接続" }),
+    )
+    .await;
+    let bulb_uri = format!("/api/devices/{}/reconnect", bulb["id"]);
+    let missing_uri = format!("/api/devices/{}/reconnect", unconnected["id"]);
+
+    // Unconnected device (no node on matterjs-server) returns 409 not_connected.
+    let (status, error) = call(&app, "POST", &missing_uri, None).await;
+    assert_eq!(
+        (status, error["error"].as_str()),
+        (StatusCode::CONFLICT, Some("not_connected")),
+        "{error}"
+    );
+
+    // Still offline, server error, or timeout all report 504 no_response.
+    for failure_mode in [
+        InterviewMode::StillOffline,
+        InterviewMode::Error,
+        InterviewMode::Silent,
+    ] {
+        *mode.lock().unwrap() = failure_mode;
+        let (status, error) = call(&app, "POST", &bulb_uri, None).await;
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (StatusCode::GATEWAY_TIMEOUT, Some("no_response")),
+            "{error}"
+        );
+    }
+
+    // Successful recovery -> 200 OK with updated connected device.
+    *mode.lock().unwrap() = InterviewMode::Recover;
+    let (status, body) = call(&app, "POST", &bulb_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["id"], bulb["id"]);
+    assert_eq!(body["device"]["state"], "connected");
+    assert!(
+        sent(&commands)
+            .iter()
+            .any(|c| c["command"] == "interview_node" && c["args"]["node_id"] == 9)
+    );
 }

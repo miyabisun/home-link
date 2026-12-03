@@ -471,6 +471,8 @@ struct AppState {
     sent: Mutex<HashMap<(u64, u16), schedule::Target>>,
     /// How long one commissioning may take, Bluetooth discovery to Wi-Fi join.
     commission_timeout: Duration,
+    /// How long one `POST /api/devices/{id}/reconnect` (`interview_node`) may take.
+    reconnect_timeout: Duration,
     wifi_move: commission::MoveTimes,
     /// The current time in Unix seconds for "all on" and its intent, and for signing a door command.
     clock: fn() -> i64,
@@ -503,6 +505,29 @@ struct AppState {
     /// The PCs connected over a WebSocket now; kept in memory only.
     pcs: pc::Pcs,
     pc_times: pc::Times,
+    /// How many manual commissionings (from the phone or admin API) are active now.
+    manual_commission: tokio::sync::watch::Sender<usize>,
+}
+
+/// Marks a manual commissioning as active until dropped so `rejoiner` yields matterjs-server's
+/// BLE proxy to the phone.
+struct ManualCommissionHold<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for ManualCommissionHold<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+impl AppState {
+    fn hold_manual_commission(&self) -> ManualCommissionHold<'_> {
+        self.manual_commission.send_modify(|n| *n += 1);
+        ManualCommissionHold(&self.manual_commission)
+    }
+
+    pub(crate) fn watch_manual_commission(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.manual_commission.subscribe()
+    }
 }
 
 /// How a task run forever under [`Home::supervise`] is doing.
@@ -533,6 +558,8 @@ struct Outdoor {
 }
 
 const COMMISSION_TIMEOUT: Duration = Duration::from_mins(5);
+/// How long matterjs-server may take to interview a node on a manual reconnect.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(40);
 /// How long a scheduled switch waits before sending again to the devices that missed it.
 const SCHEDULE_RETRY: Duration = Duration::from_secs(30);
 /// How many times a scheduled switch is sent again to the devices that missed it.
@@ -566,6 +593,7 @@ impl Home {
             runs: Mutex::new(VecDeque::new()),
             sent: Mutex::new(HashMap::new()),
             commission_timeout: COMMISSION_TIMEOUT,
+            reconnect_timeout: RECONNECT_TIMEOUT,
             wifi_move: commission::MOVE_TIMES,
             clock: now,
             sesame: sesame::Config::new(None, None, None, sesame::API_URL),
@@ -583,6 +611,7 @@ impl Home {
             ble_proxy_url: None,
             pcs: pc::Pcs::default(),
             pc_times: pc::Times::default(),
+            manual_commission: tokio::sync::watch::Sender::new(0),
         }))
     }
 
@@ -680,6 +709,18 @@ impl Home {
         Arc::get_mut(&mut self.0)
             .expect("set before the Home is shared")
             .commission_timeout = timeout;
+        self
+    }
+
+    /// Replaces how long `POST /api/devices/{id}/reconnect` waits for `interview_node`.
+    ///
+    /// # Panics
+    /// Panics once the router or a clone shares this `Home`.
+    #[must_use]
+    pub fn with_reconnect_timeout(mut self, timeout: Duration) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("set before the Home is shared")
+            .reconnect_timeout = timeout;
         self
     }
 
@@ -919,6 +960,10 @@ fn router(state: Db) -> Router {
         .route(
             "/devices/{id}/commission",
             axum::routing::post(commission_device),
+        )
+        .route(
+            "/devices/{id}/reconnect",
+            axum::routing::post(reconnect_device),
         )
         .route("/devices/{id}/wifi", axum::routing::post(move_wifi))
         .route("/devices/{id}/on", axum::routing::post(device_on))
@@ -1196,6 +1241,8 @@ struct Device {
     /// When it left, as the light watch knows it.
     left_at: Option<i64>,
     created_at: String,
+    /// `"qr"` for an `MT:` QR payload, `"manual"` for an 11-digit pairing code, or `null` when none is stored.
+    setup_code_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     qr_payload: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1218,10 +1265,15 @@ const DEVICE_SELECT: &str = "SELECT devices.id, devices.name, created_at,
 
 /// The `qr_payload` column stores either form; a QR payload starts with `MT:`.
 fn device_row(row: &rusqlite::Row, with_payload: bool) -> rusqlite::Result<Device> {
-    let code: Option<String> = if with_payload { row.get(3)? } else { None };
-    let (qr_payload, manual_code) = match code {
-        Some(code) if !code.starts_with("MT:") => (None, Some(code)),
-        code => (code, None),
+    let stored: Option<String> = row.get(3)?;
+    let setup_code_kind = stored.as_deref().map(onboarding::kind);
+    let (qr_payload, manual_code) = if with_payload {
+        match stored {
+            Some(code) if !code.starts_with("MT:") => (None, Some(code)),
+            code => (code, None),
+        }
+    } else {
+        (None, None)
     };
     Ok(Device {
         id: row.get(0)?,
@@ -1244,6 +1296,7 @@ fn device_row(row: &rusqlite::Row, with_payload: bool) -> rusqlite::Result<Devic
         left_fabric: None,
         left_at: None,
         created_at: row.get(2)?,
+        setup_code_kind,
         qr_payload,
         manual_code,
     })
@@ -1560,7 +1613,8 @@ struct CodeInput {
 }
 
 /// Enters a device into the ledger by its code alone, before it has a name or is
-/// connected; a device already there by its code is returned as it is.
+/// connected; a device already there by its code is returned as it is (upgrading a manual code
+/// to a matching `MT:` QR payload when scanned).
 async fn create_device(
     State(state): State<Db>,
     Json(input): Json<CodeInput>,
@@ -1570,11 +1624,28 @@ async fn create_device(
     let (registered, device) = {
         let db = state.db.lock().expect(UNPOISONED);
         if let Some(id) = registered_id(&db, &code)? {
-            db.execute(
-                "UPDATE devices SET vendor_id = coalesce(vendor_id, ?1),
-                    product_id = coalesce(product_id, ?2) WHERE id = ?3",
-                params![vendor_id, product_id, id],
-            )?;
+            let existing = find_device(&db, id, true)?;
+            let existing_code = existing.qr_payload.or(existing.manual_code);
+            let upgraded = existing_code
+                .as_deref()
+                .is_none_or(|old| !old.starts_with("MT:"))
+                && code.starts_with("MT:");
+            if upgraded {
+                db.execute(
+                    "UPDATE devices SET qr_payload = ?1,
+                        vendor_id = coalesce(?2, vendor_id),
+                        product_id = coalesce(?3, product_id)
+                     WHERE id = ?4",
+                    params![code, vendor_id, product_id, id],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE devices SET vendor_id = coalesce(vendor_id, ?1),
+                        product_id = coalesce(product_id, ?2)
+                     WHERE id = ?3",
+                    params![vendor_id, product_id, id],
+                )?;
+            }
             (false, find_device(&db, id, false)?)
         } else {
             db.execute(
@@ -1640,6 +1711,15 @@ fn device_name(name: &str) -> ApiResult<String> {
 /// The stored device sharing a passcode and short discriminator with `code`.
 // ponytail: scans every device per insert; a key column if the ledger outgrows a home.
 fn registered_id(db: &Connection, code: &str) -> rusqlite::Result<Option<i64>> {
+    registered_id_except(db, code, None)
+}
+
+/// The stored device (excluding `except`) sharing a [`onboarding::SetupKey`] with `code`.
+fn registered_id_except(
+    db: &Connection,
+    code: &str,
+    except: Option<i64>,
+) -> rusqlite::Result<Option<i64>> {
     let new = onboarding::keys(code).unwrap_or_default();
     let mut statement = db.prepare("SELECT id, qr_payload FROM devices ORDER BY id")?;
     let stored = statement
@@ -1648,6 +1728,9 @@ fn registered_id(db: &Connection, code: &str) -> rusqlite::Result<Option<i64>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(stored.into_iter().find_map(|(id, code)| {
+        if except == Some(id) {
+            return None;
+        }
         onboarding::keys(code.as_deref()?)
             .unwrap_or_default()
             .iter()
@@ -1656,27 +1739,45 @@ fn registered_id(db: &Connection, code: &str) -> rusqlite::Result<Option<i64>> {
     }))
 }
 
-/// A ledger change to a device: only the fields given change; `label_ids`
-/// replaces its labels.
-async fn update_device(
-    State(state): State<Db>,
-    Path(id): Path<i64>,
-    Json(input): Json<serde_json::Value>,
-) -> ApiResult<Json<Device>> {
+/// Resolves `vendor_id` / `product_id` when updating a device's setup code to `chosen`.
+fn code_ids(
+    existing: Option<&str>,
+    chosen: &str,
+    old_vendor_id: Option<u16>,
+    old_product_id: Option<u16>,
+) -> (Option<u16>, Option<u16>) {
+    if let Some((vendor_id, product_id)) = onboarding::ids(chosen) {
+        (Some(vendor_id), Some(product_id))
+    } else if existing.is_some_and(|old| onboarding::same_device(old, chosen)) {
+        (old_vendor_id, old_product_id)
+    } else {
+        (None, None)
+    }
+}
+
+struct DeviceUpdate {
+    label_ids: Option<Vec<i64>>,
+    ignored: Option<bool>,
+    name: Option<String>,
+    code: Option<String>,
+}
+
+fn parse_device_update(input: &serde_json::Value) -> ApiResult<DeviceUpdate> {
     let invalid = || {
         ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_device_update",
-            "変更は label_ids（labelのidの配列）・ignored（trueかfalse）・name（文字列）のうち、変える項目だけを送ってください".into(),
+            "変更は label_ids（labelのidの配列）・ignored（trueかfalse）・name（文字列）・qr_payload / manual_code（文字列）のうち、変える項目だけを送ってください".into(),
         )
     };
     let fields = input
         .as_object()
         .filter(|fields| {
             !fields.is_empty()
-                && fields
-                    .keys()
-                    .all(|key| ["label_ids", "ignored", "name"].contains(&key.as_str()))
+                && fields.keys().all(|key| {
+                    ["label_ids", "ignored", "name", "qr_payload", "manual_code"]
+                        .contains(&key.as_str())
+                })
         })
         .ok_or_else(invalid)?;
     let label_ids = fields
@@ -1691,36 +1792,90 @@ async fn update_device(
         .get("name")
         .map(|name| device_name(name.as_str().ok_or_else(invalid)?))
         .transpose()?;
+    let qr_payload = fields
+        .get("qr_payload")
+        .map(|value| value.as_str().map(str::to_owned).ok_or_else(invalid))
+        .transpose()?;
+    let manual_code = fields
+        .get("manual_code")
+        .map(|value| value.as_str().map(str::to_owned).ok_or_else(invalid))
+        .transpose()?;
+    let code = if qr_payload.is_some() || manual_code.is_some() {
+        Some(setup_code(qr_payload.as_ref(), manual_code.as_ref())?)
+    } else {
+        None
+    };
+    Ok(DeviceUpdate {
+        label_ids,
+        ignored,
+        name,
+        code,
+    })
+}
+
+/// A ledger change to a device: only the fields given change; `label_ids`
+/// replaces its labels, and `qr_payload` or `manual_code` registers or replaces its setup code.
+async fn update_device(
+    State(state): State<Db>,
+    Path(id): Path<i64>,
+    Json(input): Json<serde_json::Value>,
+) -> ApiResult<Json<Device>> {
+    let update = parse_device_update(&input)?;
     let device = {
         let db = state.db.lock().expect(UNPOISONED);
-        find_device(&db, id, false)?;
-        if let Some(mut ids) = label_ids {
+        let tx = db.unchecked_transaction()?;
+        let existing = find_device(&tx, id, true)?;
+        if let Some(code) = update.code.as_deref()
+            && registered_id_except(&tx, code, Some(id))?.is_some()
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "duplicate_setup_code",
+                "このコードは別の機器に登録されています".into(),
+            ));
+        }
+        if let Some(mut ids) = update.label_ids {
             ids.sort_unstable();
             ids.dedup();
             for label in &ids {
-                find_label(&db, *label)?;
+                find_label(&tx, *label)?;
             }
-            db.execute("DELETE FROM device_labels WHERE device_id = ?1", [id])?;
+            tx.execute("DELETE FROM device_labels WHERE device_id = ?1", [id])?;
             for label in ids {
-                db.execute(
+                tx.execute(
                     "INSERT INTO device_labels (device_id, label_id) VALUES (?1, ?2)",
                     [id, label],
                 )?;
             }
         }
-        if let Some(ignored) = ignored {
-            db.execute(
+        if let Some(ignored) = update.ignored {
+            tx.execute(
                 "UPDATE devices SET ignored = ?1 WHERE id = ?2",
                 params![ignored, id],
             )?;
         }
-        if let Some(name) = name {
-            db.execute(
+        if let Some(name) = update.name {
+            tx.execute(
                 "UPDATE devices SET name = ?1 WHERE id = ?2",
                 params![name, id],
             )?;
         }
-        find_device(&db, id, false)?
+        if let Some(code) = update.code {
+            let existing_code = existing.qr_payload.or(existing.manual_code);
+            let (vendor_id, product_id) = code_ids(
+                existing_code.as_deref(),
+                &code,
+                existing.vendor_id,
+                existing.product_id,
+            );
+            tx.execute(
+                "UPDATE devices SET qr_payload = ?1, vendor_id = ?2, product_id = ?3 WHERE id = ?4",
+                params![code, vendor_id, product_id, id],
+            )?;
+        }
+        let updated = find_device(&tx, id, false)?;
+        tx.commit()?;
+        updated
     };
     Ok(Json(observed(&state, device).await))
 }
@@ -2251,6 +2406,7 @@ async fn commission(
             password: &password,
         }
     };
+    let manual = state.hold_manual_commission();
     let bluetooth = state.meter.hold();
     let commissioned = commission::commission(url, &code, &network, state.commission_timeout)
         .await
@@ -2259,6 +2415,7 @@ async fn commission(
             commission::Error::Failed(failure) => commission_failed(failure, &ssid),
         })?;
     drop(bluetooth);
+    drop(manual);
     let db = state.db.lock().expect(UNPOISONED);
     let (registered, device) = record(&db, &name, &code, &commissioned)?;
     tracing::info!(
@@ -2281,6 +2438,59 @@ async fn commission(
     ))
 }
 
+/// Asks matterjs-server to re-interview an existing node over a fresh session without
+/// resetting or BLE re-commissioning the device.
+async fn reconnect_device(
+    State(state): State<Db>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let device = find_device(&state.db.lock().expect(UNPOISONED), id, false)?;
+    let url = matter_url(&state)?;
+    let nodes = matter::fetch_nodes(url, link::budget())
+        .await
+        .map_err(matter_unreachable)?;
+    let (node_id, _) = place(&device, &nodes).ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            "not_connected",
+            "機器がつながっていません".into(),
+        )
+    })?;
+    let outcome = matter::interview_node(url, node_id, state.reconnect_timeout)
+        .await
+        .map_err(matter_unreachable)?;
+    tracing::info!(
+        device = id,
+        node_id,
+        result = outcome.result(),
+        "device reconnect asked"
+    );
+    match outcome {
+        matter::Outcome::Accepted => {
+            let device = observed(&state, device).await;
+            if device.state == Some("connected") {
+                Ok(Json(json!({ "device": device })))
+            } else {
+                Err(ApiError(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "no_response",
+                    "機器から応答がありません".into(),
+                ))
+            }
+        }
+        matter::Outcome::Refused(_) => Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "reconnect_failed",
+            "機器が再接続を受け付けませんでした".into(),
+        )),
+        missed => Err(ApiError(
+            StatusCode::GATEWAY_TIMEOUT,
+            "no_response",
+            missed.reason().unwrap_or("機器から応答がありません").into(),
+        )),
+    }
+}
+
 /// Has matterjs-server commission the ledger device `id` with its stored code over
 /// the BLE proxy the phone holds open, handing over the saved Wi-Fi for devices when
 /// there is one and leaving Wi-Fi or Thread to the device, then fills in the row's
@@ -2289,9 +2499,11 @@ async fn commission_device(
     State(state): State<Db>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let manual = state.hold_manual_commission();
     let bluetooth = state.meter.hold();
     let (node_id, device) = recommission(&state, id, state.commission_timeout).await?;
     drop(bluetooth);
+    drop(manual);
     let device = observed(&state, device).await;
     Ok(Json(json!({
         "node_id": node_id,
@@ -2357,19 +2569,29 @@ fn connect_row(
         .optional()?;
     let target = if let Some(other) = other {
         let scanned = find_device(&tx, id, true)?;
+        let existing = find_device(&tx, other, true)?;
+        let existing_code = existing.qr_payload.or(existing.manual_code);
+        let incoming_code = scanned.qr_payload.or(scanned.manual_code);
+        let (chosen_code, vendor_id, product_id) = match incoming_code.as_deref() {
+            Some(incoming) => {
+                let chosen = onboarding::prefer_code(existing_code.as_deref(), incoming);
+                let (vendor_id, product_id) = code_ids(
+                    existing_code.as_deref(),
+                    chosen,
+                    existing.vendor_id,
+                    existing.product_id,
+                );
+                (Some(chosen.to_owned()), vendor_id, product_id)
+            }
+            None => (existing_code, existing.vendor_id, existing.product_id),
+        };
         tx.execute("DELETE FROM devices WHERE id = ?1", [id])?;
         tx.execute(
-            "UPDATE devices SET qr_payload = coalesce(qr_payload, ?1),
+            "UPDATE devices SET qr_payload = ?1,
                 name = CASE name WHEN '' THEN ?2 ELSE name END,
-                vendor_id = coalesce(vendor_id, ?3), product_id = coalesce(product_id, ?4)
+                vendor_id = ?3, product_id = ?4
              WHERE id = ?5",
-            params![
-                scanned.qr_payload.or(scanned.manual_code),
-                scanned.name,
-                scanned.vendor_id,
-                scanned.product_id,
-                other
-            ],
+            params![chosen_code, scanned.name, vendor_id, product_id, other],
         )?;
         other
     } else {
@@ -2583,29 +2805,70 @@ fn record(
 ) -> ApiResult<(bool, Device)> {
     let (vendor, serial) = commissioned.identity.clone().unzip();
     let mac = &commissioned.mac;
-    let by_identifier: Option<i64> = db
+    let tx = db.unchecked_transaction()?;
+    let by_identifier: Option<i64> = tx
         .query_row(
-            "SELECT id FROM devices WHERE (vendor = ?1 AND serial_number = ?2) OR mac = ?3
+            "SELECT id FROM devices
+             WHERE (vendor = ?1 AND serial_number = ?2 COLLATE NOCASE) OR mac = ?3
              ORDER BY id LIMIT 1",
             params![vendor, serial, mac],
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(id) = by_identifier.or(registered_id(db, code)?) {
-        db.execute(
-            "UPDATE devices SET vendor = coalesce(vendor, ?1),
-                serial_number = coalesce(serial_number, ?2), mac = coalesce(mac, ?3)
-             WHERE id = ?4",
-            params![vendor, serial, mac, id],
-        )?;
-        return Ok((false, find_device(db, id, false)?));
+    let by_code = registered_id(&tx, code)?;
+    if let Some(id) = by_identifier.or(by_code) {
+        let existing = find_device(&tx, id, true)?;
+        let existing_code = existing.qr_payload.or(existing.manual_code);
+        let chosen = onboarding::prefer_code(existing_code.as_deref(), code).to_owned();
+        let (vendor_id, product_id) = code_ids(
+            existing_code.as_deref(),
+            &chosen,
+            existing.vendor_id,
+            existing.product_id,
+        );
+        // If an unconnected placeholder row holds `code`, fold it into `id` before writing `qr_payload`.
+        let can_write_code = if let Some(dup) = by_code.filter(|&dup| dup != id) {
+            let other = find_device(&tx, dup, false)?;
+            if other.serial_number.is_none() {
+                tx.execute("DELETE FROM devices WHERE id = ?1", [dup])?;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if can_write_code {
+            tx.execute(
+                "UPDATE devices SET qr_payload = ?1, vendor_id = ?2, product_id = ?3,
+                    vendor = coalesce(vendor, ?4),
+                    serial_number = coalesce(serial_number, ?5),
+                    mac = coalesce(mac, ?6)
+                 WHERE id = ?7",
+                params![chosen, vendor_id, product_id, vendor, serial, mac, id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE devices SET vendor = coalesce(vendor, ?1),
+                    serial_number = coalesce(serial_number, ?2),
+                    mac = coalesce(mac, ?3)
+                 WHERE id = ?4",
+                params![vendor, serial, mac, id],
+            )?;
+        }
+        let device = find_device(&tx, id, false)?;
+        tx.commit()?;
+        return Ok((false, device));
     }
-    db.execute(
-        "INSERT INTO devices (qr_payload, vendor, serial_number, mac, name)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![code, vendor, serial, mac, name],
+    let (vendor_id, product_id) = onboarding::ids(code).unzip();
+    tx.execute(
+        "INSERT INTO devices (qr_payload, vendor, serial_number, mac, name, vendor_id, product_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![code, vendor, serial, mac, name, vendor_id, product_id],
     )?;
-    Ok((true, find_device(db, db.last_insert_rowid(), false)?))
+    let device = find_device(&tx, tx.last_insert_rowid(), false)?;
+    tx.commit()?;
+    Ok((true, device))
 }
 
 fn matter_url(state: &AppState) -> ApiResult<&str> {

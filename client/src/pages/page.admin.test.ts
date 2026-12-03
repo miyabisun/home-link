@@ -289,6 +289,36 @@ describe("the devices and the labels", () => {
     expect(desk.strays).toEqual([]);
   });
 
+  it("a device page shows its setup code status and reconnects when no_response", async () => {
+    const devices = ledger();
+    devices[0].setup_code_kind = "qr";
+    devices[1].setup_code_kind = "manual";
+    devices[2].setup_code_kind = null;
+    devices[2].state = "no_response";
+    const desk = ledgerHome([], devices);
+    desk.answer("POST /api/devices/3/reconnect", () => {
+      devices[2].state = "connected";
+      return { device: devices[2] };
+    });
+
+    open("/devices/1");
+    expect(await screen.findByText("QR保存済み")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "再接続" })).toBeNull();
+
+    open("/devices/2");
+    expect(await screen.findByText("11桁保存済み")).toBeTruthy();
+
+    open("/devices/3");
+    expect(await screen.findByText("コード未保存")).toBeTruthy();
+    const reconnect = screen.getByRole("button", { name: "再接続" });
+    await fireEvent.click(reconnect);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "再接続" })).toBeNull(),
+    );
+    expect(desk.sent("POST /api/devices/3/reconnect")).toHaveLength(1);
+    expect(desk.strays).toEqual([]);
+  });
+
   it("labels keep their names unique and are deleted", async () => {
     const desk = ledgerHome([label({ id: 1, name: "常夜灯" })]);
     desk.answer("POST /api/labels", refused(409, "同じ名前のlabelがあります"));

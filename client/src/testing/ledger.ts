@@ -18,6 +18,7 @@ const device = (fields: Partial<Device> & Pick<Device, "id" | "name">) =>
     ignored: false,
     left_fabric: false,
     left_at: null,
+    setup_code_kind: "qr",
     ...fields,
   }) as Device;
 

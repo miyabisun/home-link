@@ -23,6 +23,7 @@ import {
   sceneRunText,
   stepsNote,
   scheduleText,
+  setupCodeText,
   stateText,
   outageText,
   watchBadge,
@@ -85,6 +86,13 @@ describe("device states", () => {
     expect(stateText("unconnected", true)).toBe("登録が外れた");
     expect(stateText("unconnected", false)).toBe("未接続");
     expect(stateText(null, null)).toBeNull();
+  });
+
+  it("describes the stored setup code kind concisely", () => {
+    expect(setupCodeText("qr")).toBe("QR保存済み");
+    expect(setupCodeText("manual")).toBe("11桁保存済み");
+    expect(setupCodeText(null)).toBe("コード未保存");
+    expect(setupCodeText(undefined)).toBeNull();
   });
 });
 

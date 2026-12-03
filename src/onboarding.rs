@@ -49,6 +49,40 @@ pub fn keys(code: &str) -> Option<Vec<SetupKey>> {
     }
 }
 
+/// `"qr"` for a Matter QR payload (`MT:…`), `"manual"` for an 11-digit pairing code.
+#[must_use]
+pub fn kind(code: &str) -> &'static str {
+    if code.starts_with("MT:") {
+        "qr"
+    } else {
+        "manual"
+    }
+}
+
+/// Whether two stored codes share at least one [`SetupKey`].
+#[must_use]
+pub fn same_device(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (keys(a), keys(b)) else {
+        return false;
+    };
+    a.iter().any(|key| b.contains(key))
+}
+
+/// Chooses the setup code to store when `incoming` succeeded or matched an existing row:
+/// keeps `existing` only when it is already a QR payload for the same device and `incoming`
+/// is its 11-digit manual code; otherwise adopts `incoming`.
+#[must_use]
+pub fn prefer_code<'a>(existing: Option<&'a str>, incoming: &'a str) -> &'a str {
+    if let Some(old) = existing
+        && old.starts_with("MT:")
+        && !incoming.starts_with("MT:")
+        && same_device(old, incoming)
+    {
+        return old;
+    }
+    incoming
+}
+
 const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
 // The spec rejects these trivially guessable setup passcodes.
 const INVALID_PASSCODES: [u32; 12] = [
@@ -163,8 +197,8 @@ fn decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALPHABET, Discriminator, SetupKey, discriminator, ids, is_valid, keys, normalize_manual,
-        verhoeff_ok,
+        ALPHABET, Discriminator, SetupKey, discriminator, ids, is_valid, keys, kind,
+        normalize_manual, prefer_code, same_device, verhoeff_ok,
     };
 
     // Matter specification example: vendor 0xFFF1, product 0x8000,
@@ -330,6 +364,44 @@ mod tests {
             "manual"
         );
         assert_eq!(discriminator("MT:abc"), None, "malformed");
+    }
+
+    #[test]
+    fn code_kind_and_preference_upgrade_manual_to_qr_and_replace_stale_codes() {
+        assert_eq!(kind(SPEC_EXAMPLE), "qr");
+        assert_eq!(kind("34970112332"), "manual");
+
+        assert!(same_device(SPEC_EXAMPLE, "34970112332"));
+        assert!(!same_device(SPEC_EXAMPLE, EXPIRED_SHARED_CODES[0]));
+        assert!(!same_device("MT:abc", SPEC_EXAMPLE));
+
+        assert_eq!(prefer_code(None, SPEC_EXAMPLE), SPEC_EXAMPLE);
+        assert_eq!(prefer_code(None, "34970112332"), "34970112332");
+        assert_eq!(
+            prefer_code(Some("34970112332"), SPEC_EXAMPLE),
+            SPEC_EXAMPLE,
+            "manual code upgrades to matching QR"
+        );
+        assert_eq!(
+            prefer_code(Some(SPEC_EXAMPLE), "34970112332"),
+            SPEC_EXAMPLE,
+            "QR is kept over a manual code for the same device"
+        );
+        assert_eq!(
+            prefer_code(Some(EXPIRED_SHARED_CODES[0]), SPEC_EXAMPLE),
+            SPEC_EXAMPLE,
+            "different setup key is replaced by the new QR"
+        );
+        assert_eq!(
+            prefer_code(Some(SPEC_EXAMPLE), EXPIRED_SHARED_CODES[0]),
+            EXPIRED_SHARED_CODES[0],
+            "different setup key replaces the old QR when commissioned with it"
+        );
+        assert_eq!(
+            prefer_code(Some(EXPIRED_SHARED_CODES[0]), "34970112332"),
+            "34970112332",
+            "different manual code replaces the expired one"
+        );
     }
 
     /// Builds an 11-digit manual code from its fields.

@@ -453,6 +453,19 @@ pub async fn fetch_nodes(url: &str, deadline: Instant) -> Result<Vec<Value>, Fau
     nodes
 }
 
+/// Asks matterjs-server to interview `node_id` over a fresh session within `timeout`.
+///
+/// # Errors
+/// Fails when matterjs-server cannot be reached or drops the connection.
+pub async fn interview_node(url: &str, node_id: u64, timeout: Duration) -> Result<Outcome, Fault> {
+    let deadline = Instant::now() + timeout;
+    let mut link = Link::open(url, deadline).await?;
+    let request = json!({ "command": "interview_node", "args": { "node_id": node_id } });
+    let reply = link.request(request, deadline).await;
+    link.close().await;
+    Ok(Outcome::of(reply?.as_ref()))
+}
+
 /// A switch: the nodes read in its session and each device's outcome.
 pub struct Switched {
     pub nodes: Vec<Value>,
