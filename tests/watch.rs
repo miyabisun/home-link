@@ -74,6 +74,10 @@ struct Matter {
     /// Whether a connection listens for events, and the events still to send it.
     listening: bool,
     events: Vec<Value>,
+    /// Extra climate sensor nodes: `(node_id, serial, available, battery_percent)`.
+    sensors: Vec<(u64, String, bool, Option<u8>)>,
+    /// How many `get_nodes` requests the fake server handled.
+    get_nodes_calls: usize,
 }
 
 /// A Wi-Fi bulb, a Thread bulb (a child of the router 0x4c00) and a Wi-Fi bulb the ledger ignores.
@@ -100,6 +104,24 @@ fn nodes(matter: &Matter) -> Value {
     ]
     .into_iter()
     .flatten()
+    .chain(
+        matter
+            .sensors
+            .iter()
+            .map(|(id, serial, available, battery)| {
+                let mut attrs = json!({
+                    "0/40/1": "Aqara", "0/40/15": serial, "0/40/3": "Aqara Climate Sensor W100",
+                    "0/29/0": [{ "0": 18, "1": 1 }, { "0": 22, "1": 3 }],
+                    "1/29/0": [{ "0": 770, "1": 1 }], "1/1026/0": 2833,
+                    "2/29/0": [{ "0": 775, "1": 1 }], "2/1029/0": 5196,
+                    "6/29/0": [{ "0": 17, "1": 1 }],
+                });
+                if let Some(pct) = battery {
+                    attrs["6/47/12"] = json!(u64::from(*pct) * 2);
+                }
+                json!({ "node_id": id, "available": available, "attributes": attrs })
+            }),
+    )
     .collect()
 }
 
@@ -132,7 +154,10 @@ async fn fake_matter(matter: Arc<Mutex<Matter>>) -> SocketAddr {
                             matter.asked.push((name.clone(), node));
                         }
                         match name.as_str() {
-                            "get_nodes" => json!({ "message_id": id, "result": nodes(&matter) }),
+                            "get_nodes" => {
+                                matter.get_nodes_calls += 1;
+                                json!({ "message_id": id, "result": nodes(&matter) })
+                            }
                             "start_listening" => {
                                 matter.listening = true;
                                 json!({ "message_id": id, "result": nodes(&matter) })
@@ -661,4 +686,90 @@ async fn a_ledger_bulb_that_leaves_the_fabric_is_shown_and_comes_back_when_regis
     the_bulb_that_left_is_shown_everywhere(&rig).await;
     the_lights_and_devices_show_the_bulb_that_left(&rig).await;
     the_bulb_registered_again_is_back(&rig).await;
+}
+
+#[tokio::test]
+async fn a_climate_sensor_low_battery_and_unavailable_ask_for_attention_and_clear() {
+    let matter = Arc::new(Mutex::new(Matter {
+        sensors: vec![
+            (88, "w100-1".into(), true, Some(80)),
+            (89, "w100-ignored".into(), false, Some(10)),
+        ],
+        ..Matter::default()
+    }));
+    let addr = fake_matter(matter.clone()).await;
+    let db = home_link::open_db(":memory:").unwrap();
+    db.execute(
+        "INSERT INTO devices (vendor, serial_number, name, ignored) VALUES ('Aqara', 'w100-1', '寝室・温湿度計', 0)",
+        [],
+    )
+    .unwrap();
+    let watched_id = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO devices (vendor, serial_number, name, ignored) VALUES ('Aqara', 'w100-ignored', '物置・温湿度計', 1)",
+        [],
+    )
+    .unwrap();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws"))).with_clock(|| minute(20));
+    let app = home.router();
+
+    // Healthy sensor: no attention.
+    home.check_lights(minute(0)).await;
+    assert_eq!(
+        attention(&app).await,
+        json!([]),
+        "healthy sensor asks nothing"
+    );
+
+    // Low battery (< 20%): asks; GET /api/attention does not query matterjs-server.
+    matter.lock().unwrap().sensors[0].3 = Some(19);
+    home.check_lights(minute(1)).await;
+    let calls_before = matter.lock().unwrap().get_nodes_calls;
+    assert_eq!(
+        attention(&app).await,
+        json!([{
+            "kind": "sensor_battery",
+            "name": "寝室・温湿度計",
+            "device_id": watched_id,
+            "battery": 19
+        }]),
+        "low battery asks for attention (ignored sensor excluded)"
+    );
+    assert_eq!(
+        matter.lock().unwrap().get_nodes_calls,
+        calls_before,
+        "GET /api/attention must not query matterjs-server"
+    );
+
+    // Battery restored: attention clears.
+    matter.lock().unwrap().sensors[0].3 = Some(55);
+    home.check_lights(minute(2)).await;
+    assert_eq!(attention(&app).await, json!([]), "restored battery clears");
+
+    // Unavailable for 14 minutes: not yet lost; at 15 minutes: SensorLost; back available: clears.
+    matter.lock().unwrap().sensors[0].2 = false;
+    for n in 3..=17 {
+        home.check_lights(minute(n)).await;
+        assert_eq!(
+            attention(&app).await,
+            json!([]),
+            "unavailable under 15 minutes at minute {n}"
+        );
+    }
+    home.check_lights(minute(18)).await;
+    assert_eq!(
+        attention(&app).await,
+        json!([{
+            "kind": "sensor_lost",
+            "name": "寝室・温湿度計",
+            "device_id": watched_id,
+            "since": minute(3),
+            "battery": 55
+        }]),
+        "unavailable for 15 minutes asks for attention"
+    );
+
+    matter.lock().unwrap().sensors[0].2 = true;
+    home.check_lights(minute(19)).await;
+    assert_eq!(attention(&app).await, json!([]), "available again clears");
 }

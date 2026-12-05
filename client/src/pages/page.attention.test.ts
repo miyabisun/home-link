@@ -39,6 +39,19 @@ const items = [
     reason: "wrong_code",
   },
   {
+    kind: "sensor_lost",
+    name: "寝室・温湿度計",
+    device_id: 6,
+    since: minutes(25),
+    battery: 55,
+  },
+  {
+    kind: "sensor_battery",
+    name: "書斎・温湿度計",
+    device_id: 7,
+    battery: 15,
+  },
+  {
     kind: "meter_lost",
     since: minutes(20),
     trouble: "no_adapter",
@@ -81,7 +94,7 @@ describe("what asks for the user", () => {
   it("what asks for the user is listed at the top of the home", async () => {
     asking(items);
     open("/");
-    await waitFor(() => expect(links()).toHaveLength(4));
+    await waitFor(() => expect(links()).toHaveLength(6));
     expect(links()[0].textContent).toContain(
       "からつながりません。照明を操作できません。",
     );
@@ -89,7 +102,14 @@ describe("what asks for the user", () => {
       "壁のスイッチで電源を入れ直してください。",
     );
     expect(links()[2].textContent).toContain("アプリで登録し直してください。");
+    expect(links()[3].textContent).toContain("寝室・温湿度計が");
     expect(links()[3].textContent).toContain(
+      "電池（最後は55%）と置き場所を確かめてください。",
+    );
+    expect(links()[4].textContent).toBe(
+      "書斎・温湿度計の電池が残り15%です。交換してください。",
+    );
+    expect(links()[5].textContent).toContain(
       "UB500が外れています。挿し直してください。",
     );
   });
@@ -111,19 +131,27 @@ describe("what asks for the user", () => {
   it("each item leads to the page that shows more of it", async () => {
     asking(items);
     open("/");
-    await waitFor(() => expect(links()).toHaveLength(4));
+    await waitFor(() => expect(links()).toHaveLength(6));
     await fireEvent.click(links()[1]);
     expect(title()).toBe("照明の接続");
     open("/");
-    await waitFor(() => expect(links()).toHaveLength(4));
+    await waitFor(() => expect(links()).toHaveLength(6));
     await fireEvent.click(links()[3]);
+    expect(title()).toBe("温度計");
+    open("/");
+    await waitFor(() => expect(links()).toHaveLength(6));
+    await fireEvent.click(links()[5]);
     expect(title()).toBe("温度計");
   });
 
-  it("the meter's page shows what of the meter asks for the user", async () => {
+  it("the meter's page shows what of the meter and sensors asks for the user", async () => {
     asking(items);
     open("/meter");
-    await waitFor(() => expect(links()).toHaveLength(1));
-    expect(links()[0].textContent).toContain("温度計を");
+    await waitFor(() => expect(links()).toHaveLength(3));
+    expect(links()[0].textContent).toContain("寝室・温湿度計が");
+    expect(links()[1].textContent).toContain(
+      "書斎・温湿度計の電池が残り15%です。",
+    );
+    expect(links()[2].textContent).toContain("温度計を");
   });
 });

@@ -647,6 +647,36 @@ describe("what asks for the user", () => {
     );
     expect(attentionHref(item)).toBe("/meter");
   });
+
+  it("tells a climate sensor unresponsive with its last battery and where to look", () => {
+    const lost = {
+      kind: "sensor_lost" as const,
+      name: "寝室・温湿度計",
+      device_id: 6,
+      since: T0 + 5 * 60,
+      battery: 55 as number | null,
+    };
+    expect(attentionText(lost, now)).toBe(
+      "寝室・温湿度計が00:05から応答していません。電池（最後は55%）と置き場所を確かめてください。",
+    );
+    expect(attentionText({ ...lost, battery: null }, now)).toBe(
+      "寝室・温湿度計が00:05から応答していません。電池と置き場所を確かめてください。",
+    );
+    expect(attentionHref(lost)).toBe("/meter");
+  });
+
+  it("tells a climate sensor's battery to be changed", () => {
+    const item = {
+      kind: "sensor_battery" as const,
+      name: "寝室・温湿度計",
+      device_id: 6,
+      battery: 19,
+    };
+    expect(attentionText(item, now)).toBe(
+      "寝室・温湿度計の電池が残り19%です。交換してください。",
+    );
+    expect(attentionHref(item)).toBe("/meter");
+  });
 });
 
 describe("routines", () => {

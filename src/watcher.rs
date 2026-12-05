@@ -19,7 +19,7 @@ use crate::{
     link::{Link, OPEN_TIMEOUT, Outcome, next_id},
     match_ledger, matter, place,
     rejoin::{Leaves, Pursuit, Reason},
-    watch::{Cause, Change, Key, Left, LeftBy, Outage, Seen},
+    watch::{Cause, Change, Key, Left, LeftBy, Outage, Seen, SeenSensor},
 };
 
 /// One check's reading of every node and of the lights due a read.
@@ -482,7 +482,7 @@ fn keep_traces(
         Ok((
             row.get(0)?,
             Trace {
-                kind: ["light", "plug", "aircon", "other"]
+                kind: ["light", "plug", "aircon", "sensor", "other"]
                     .into_iter()
                     .find(|k| kind.as_deref() == Some(*k)),
                 node_id: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
@@ -555,17 +555,48 @@ fn left_lights(
         .collect()
 }
 
+/// Ledger climate sensors currently served by matterjs-server, with their availability and battery.
+fn observed_sensors(devices: &[Device], nodes: &[Value]) -> Vec<SeenSensor> {
+    devices
+        .iter()
+        .filter_map(|device| {
+            let (node, endpoint) = place(device, nodes)?;
+            let (matter::Kind::Sensor, _) = matter::kind(nodes, node, endpoint)? else {
+                return None;
+            };
+            let (available, product) = matter::describe(nodes, node, endpoint);
+            let battery = matter::climate(nodes, node, endpoint).and_then(|c| c.battery);
+            let name = if device.name.is_empty() {
+                product
+                    .or_else(|| device.vendor.clone())
+                    .unwrap_or_else(|| "名前なし".into())
+            } else {
+                device.name.clone()
+            };
+            Some(SeenSensor {
+                device: device.id,
+                name,
+                ignored: device.ignored,
+                available,
+                battery,
+            })
+        })
+        .collect()
+}
+
+struct Observed {
+    lights: Vec<Seen>,
+    left: Vec<Left>,
+    sensors: Vec<SeenSensor>,
+}
+
 /// What one check saw: every light with its name, ledger row, availability and, when due,
-/// whether it answered a read, and the ledger lights not served; `Ok(None)` when
-/// matterjs-server was out of reach.
+/// whether it answered a read, the ledger lights not served, and ledger climate sensors;
+/// `Ok(None)` when matterjs-server was out of reach.
 ///
 /// # Errors
 /// When the ledger cannot be read: which lights it ignores is not known, so nothing is judged.
-async fn observe(
-    state: &AppState,
-    url: &str,
-    at: i64,
-) -> rusqlite::Result<Option<(Vec<Seen>, Vec<Left>)>> {
+async fn observe(state: &AppState, url: &str, at: i64) -> rusqlite::Result<Option<Observed>> {
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let Ok(mut link) = Link::open(url, deadline).await else {
         return Ok(None);
@@ -597,6 +628,7 @@ async fn observe(
         &state.removed.lock().expect(UNPOISONED),
         &leaves,
     );
+    let sensors = observed_sensors(&devices, &nodes);
     let mut seen: Vec<Seen> = lights
         .iter()
         .zip(names)
@@ -636,7 +668,11 @@ async fn observe(
         }
     }
     link.close().await;
-    Ok(Some((seen, left)))
+    Ok(Some(Observed {
+        lights: seen,
+        left,
+        sensors,
+    }))
 }
 
 /// Keeps that matterjs-server removed `node` at `at`.
@@ -773,19 +809,23 @@ pub(crate) async fn check(state: &AppState, at: i64) {
     let Some(url) = state.matter_url.as_deref() else {
         return;
     };
-    let seen = match observe(state, url, at).await {
-        Ok(seen) => seen,
+    let observed = match observe(state, url, at).await {
+        Ok(observed) => observed,
         Err(error) => {
             tracing::warn!(%error, "ledger not read; lights not checked");
             return;
         }
     };
-    let (seen, left) = seen.unzip();
-    let step = state.watch.lock().expect(UNPOISONED).step(
-        at,
-        seen.as_deref(),
-        left.as_deref().unwrap_or_default(),
-    );
+    let (seen, left, sensors) = match observed {
+        Some(observed) => (Some(observed.lights), observed.left, Some(observed.sensors)),
+        None => (None, Vec::new(), None),
+    };
+    let step = {
+        let mut watch = state.watch.lock().expect(UNPOISONED);
+        let step = watch.step(at, seen.as_deref(), &left);
+        watch.step_sensors(at, sensors.as_deref());
+        step
+    };
     for change in &step.changes {
         record(state, change);
     }

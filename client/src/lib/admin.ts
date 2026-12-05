@@ -454,7 +454,20 @@ export type Attention =
       trouble: "no_bluetooth" | "no_adapter" | "adapter_down" | "meter_silent";
       battery: number | null;
     }
-  | { kind: "meter_battery"; battery: number };
+  | { kind: "meter_battery"; battery: number }
+  | {
+      kind: "sensor_lost";
+      name: string;
+      device_id: number;
+      since: number;
+      battery: number | null;
+    }
+  | {
+      kind: "sensor_battery";
+      name: string;
+      device_id: number;
+      battery: number;
+    };
 
 const POWER_CYCLE = "壁のスイッチで電源を入れ直してください。";
 const REGISTER_AGAIN = "アプリで登録し直してください。";
@@ -480,6 +493,10 @@ export function attentionText(item: Attention, now: number): string {
       return `温度計を${moment(item.since, now)}から読めていません。${meterTodo(item)}`;
     case "meter_battery":
       return `温度計の電池が残り${item.battery}%です。交換してください。`;
+    case "sensor_lost":
+      return `${item.name}が${moment(item.since, now)}から応答していません。電池${item.battery === null ? "" : `（最後は${item.battery}%）`}と置き場所を確かめてください。`;
+    case "sensor_battery":
+      return `${item.name}の電池が残り${item.battery}%です。交換してください。`;
   }
 }
 
@@ -502,7 +519,10 @@ function meterTodo({
 
 /** The page that shows more of it. */
 export function attentionHref(item: Attention): string {
-  return item.kind === "meter_lost" || item.kind === "meter_battery"
+  return item.kind === "meter_lost" ||
+    item.kind === "meter_battery" ||
+    item.kind === "sensor_lost" ||
+    item.kind === "sensor_battery"
     ? "/meter"
     : "/lights";
 }

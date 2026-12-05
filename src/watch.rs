@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::{
-    meter::care::Trouble,
+    meter::care::{ASK_AFTER as SENSOR_LOST_AFTER, LOW_BATTERY as SENSOR_LOW_BATTERY, Trouble},
     rejoin::{Leaves, Pursuit, Reason},
 };
 
@@ -52,6 +52,20 @@ pub struct Seen {
     pub available: bool,
     /// Whether it answered a read of its On/Off, when one was sent in this check.
     pub answered: Option<bool>,
+}
+
+/// One ledger climate sensor as a check saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenSensor {
+    /// Its ledger row.
+    pub device: i64,
+    pub name: String,
+    /// The ledger ignores it: it is not watched.
+    pub ignored: bool,
+    /// matterjs-server serves it as available and, behind a bridge, the bridge reaches it.
+    pub available: bool,
+    /// Remaining battery percent, when reported.
+    pub battery: Option<u8>,
 }
 
 /// A ledger light matterjs-server does not serve: it left the fabric, and only registering it
@@ -216,6 +230,14 @@ struct Light {
     outage: Option<Outage>,
 }
 
+/// What the watch knows of one ledger climate sensor.
+#[derive(Clone, Debug, Default)]
+struct Sensor {
+    name: String,
+    unavailable_since: Option<i64>,
+    battery: Option<u8>,
+}
+
 /// A change worth a log line and a write to the history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -259,6 +281,19 @@ pub enum Attention {
     },
     /// The meter's battery below [`crate::meter::care::LOW_BATTERY`].
     MeterBattery { battery: u8 },
+    /// A ledger climate sensor unavailable for [`crate::meter::care::ASK_AFTER`].
+    SensorLost {
+        name: String,
+        device_id: i64,
+        since: i64,
+        battery: Option<u8>,
+    },
+    /// A ledger climate sensor's battery below [`crate::meter::care::LOW_BATTERY`].
+    SensorBattery {
+        name: String,
+        device_id: i64,
+        battery: u8,
+    },
 }
 
 /// What one check calls for.
@@ -277,6 +312,10 @@ pub struct Watch {
     lights: BTreeMap<Key, Light>,
     /// The stretches of ledger lights that left the fabric, by ledger row.
     left: BTreeMap<i64, Outage>,
+    /// What the watch knows of one ledger climate sensor.
+    sensors: BTreeMap<i64, Sensor>,
+    /// The latest check at which matterjs-server answered for sensors.
+    sensors_checked_at: Option<i64>,
     server: Option<Outage>,
     server_up_since: Option<i64>,
     checked_at: Option<i64>,
@@ -341,6 +380,29 @@ impl Watch {
             }
         }
         step
+    }
+
+    /// Takes in the ledger climate sensors seen in one check at `at`, or `None` when
+    /// matterjs-server was out of reach.
+    pub fn step_sensors(&mut self, at: i64, seen: Option<&[SeenSensor]>) {
+        let Some(seen) = seen else {
+            return;
+        };
+        self.sensors_checked_at = Some(at);
+        let watched: Vec<&SeenSensor> = seen.iter().filter(|sensor| !sensor.ignored).collect();
+        self.sensors
+            .retain(|device, _| watched.iter().any(|sensor| sensor.device == *device));
+        for seen in watched {
+            let sensor = self.sensors.entry(seen.device).or_default();
+            sensor.name.clone_from(&seen.name);
+            if seen.available {
+                sensor.unavailable_since = None;
+                sensor.battery = seen.battery;
+            } else {
+                sensor.unavailable_since.get_or_insert(at);
+                sensor.battery = seen.battery.or(sensor.battery);
+            }
+        }
     }
 
     fn server_down(&mut self, at: i64, step: &mut Step) {
@@ -765,7 +827,34 @@ impl Watch {
                 reason: outage.rejoin.asks(now)?,
             })
         });
-        server.into_iter().chain(still_down).chain(left).collect()
+        let sensors = self.sensors.iter().filter_map(|(&device_id, sensor)| {
+            if let Some(since) = sensor.unavailable_since
+                && self
+                    .sensors_checked_at
+                    .is_some_and(|checked| checked - since >= SENSOR_LOST_AFTER)
+            {
+                return Some(Attention::SensorLost {
+                    name: sensor.name.clone(),
+                    device_id,
+                    since,
+                    battery: sensor.battery,
+                });
+            }
+            sensor
+                .battery
+                .filter(|&battery| battery < SENSOR_LOW_BATTERY)
+                .map(|battery| Attention::SensorBattery {
+                    name: sensor.name.clone(),
+                    device_id,
+                    battery,
+                })
+        });
+        server
+            .into_iter()
+            .chain(still_down)
+            .chain(left)
+            .chain(sensors)
+            .collect()
     }
 }
 
@@ -1900,6 +1989,213 @@ mod tests {
             watch.pursued(),
             Vec::<i64>::new(),
             "non-ledger down light is not pursued"
+        );
+    }
+
+    fn sensor(
+        device: i64,
+        name: &str,
+        available: bool,
+        battery: Option<u8>,
+        ignored: bool,
+    ) -> SeenSensor {
+        SeenSensor {
+            device,
+            name: name.into(),
+            ignored,
+            available,
+            battery,
+        }
+    }
+
+    #[test]
+    fn a_sensor_battery_below_twenty_asks_until_changed() {
+        let mut watch = Watch::default();
+        watch.step_sensors(
+            minute(0),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(20), false)]),
+        );
+        assert_eq!(watch.attention(minute(0)), [], "20% is not below");
+
+        watch.step_sensors(
+            minute(1),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(19), false)]),
+        );
+        assert_eq!(
+            watch.attention(minute(1)),
+            [Attention::SensorBattery {
+                name: "寝室・温湿度計".into(),
+                device_id: 6,
+                battery: 19,
+            }],
+            "below 20% asks"
+        );
+
+        watch.step_sensors(
+            minute(2),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(95), false)]),
+        );
+        assert_eq!(watch.attention(minute(2)), [], "battery changed");
+
+        watch.step_sensors(
+            minute(3),
+            Some(&[sensor(6, "寝室・温湿度計", true, None, false)]),
+        );
+        assert_eq!(watch.attention(minute(3)), [], "no battery reported");
+    }
+
+    #[test]
+    fn a_sensor_unavailable_fifteen_minutes_asks_until_available_again() {
+        let mut watch = Watch::default();
+        watch.step_sensors(
+            minute(0),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(80), false)]),
+        );
+        for n in 1..=15 {
+            watch.step_sensors(
+                minute(n),
+                Some(&[sensor(6, "寝室・温湿度計", false, Some(80), false)]),
+            );
+            assert_eq!(
+                watch.attention(minute(n)),
+                [],
+                "under 15 minutes at minute {n}"
+            );
+        }
+        watch.step_sensors(
+            minute(16),
+            Some(&[sensor(6, "寝室・温湿度計", false, Some(80), false)]),
+        );
+        assert_eq!(
+            watch.attention(minute(16)),
+            [Attention::SensorLost {
+                name: "寝室・温湿度計".into(),
+                device_id: 6,
+                since: minute(1),
+                battery: Some(80),
+            }],
+            "15 minutes unavailable asks"
+        );
+
+        watch.step_sensors(
+            minute(17),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(80), false)]),
+        );
+        assert_eq!(watch.attention(minute(17)), [], "available again");
+
+        for n in 18..=31 {
+            watch.step_sensors(
+                minute(n),
+                Some(&[sensor(6, "寝室・温湿度計", false, Some(80), false)]),
+            );
+            assert_eq!(watch.attention(minute(n)), [], "counted anew at minute {n}");
+        }
+    }
+
+    #[test]
+    fn a_sensor_low_battery_that_stops_answering_asks_once_with_its_battery() {
+        let mut watch = Watch::default();
+        watch.step_sensors(
+            minute(0),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(19), false)]),
+        );
+        assert_eq!(
+            watch.attention(minute(0)),
+            [Attention::SensorBattery {
+                name: "寝室・温湿度計".into(),
+                device_id: 6,
+                battery: 19,
+            }],
+            "low battery while available"
+        );
+        for n in 1..=15 {
+            watch.step_sensors(
+                minute(n),
+                Some(&[sensor(6, "寝室・温湿度計", false, None, false)]),
+            );
+            assert_eq!(
+                watch.attention(minute(n)),
+                [Attention::SensorBattery {
+                    name: "寝室・温湿度計".into(),
+                    device_id: 6,
+                    battery: 19,
+                }],
+                "keeps low battery alert before 15 minutes at minute {n}"
+            );
+        }
+        watch.step_sensors(
+            minute(16),
+            Some(&[sensor(6, "寝室・温湿度計", false, None, false)]),
+        );
+        assert_eq!(
+            watch.attention(minute(16)),
+            [Attention::SensorLost {
+                name: "寝室・温湿度計".into(),
+                device_id: 6,
+                since: minute(1),
+                battery: Some(19),
+            }],
+            "lost carries last battery, not both alerts"
+        );
+    }
+
+    #[test]
+    fn an_ignored_or_removed_sensor_is_not_watched() {
+        let mut watch = Watch::default();
+        for n in 0..=20 {
+            watch.step_sensors(
+                minute(n),
+                Some(&[sensor(6, "寝室・温湿度計", false, Some(10), true)]),
+            );
+        }
+        assert_eq!(
+            watch.attention(minute(20)),
+            [],
+            "ignored sensor asks nothing"
+        );
+
+        watch.step_sensors(
+            minute(21),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(10), false)]),
+        );
+        assert_eq!(
+            watch.attention(minute(21)),
+            [Attention::SensorBattery {
+                name: "寝室・温湿度計".into(),
+                device_id: 6,
+                battery: 10,
+            }],
+            "unignored asks"
+        );
+
+        watch.step_sensors(
+            minute(22),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(10), true)]),
+        );
+        assert_eq!(watch.attention(minute(22)), [], "ignored again clears");
+
+        watch.step_sensors(
+            minute(23),
+            Some(&[sensor(6, "寝室・温湿度計", true, Some(10), false)]),
+        );
+        watch.step_sensors(minute(24), Some(&[]));
+        assert_eq!(watch.attention(minute(24)), [], "removed clears");
+    }
+
+    #[test]
+    fn matterjs_server_unreachable_does_not_mark_sensors_lost() {
+        let mut watch = Watch::default();
+        watch.step_sensors(
+            minute(0),
+            Some(&[sensor(6, "寝室・温湿度計", false, Some(80), false)]),
+        );
+        for n in 1..=20 {
+            watch.step_sensors(minute(n), None);
+        }
+        assert_eq!(
+            watch.attention(minute(20)),
+            [],
+            "server unreachable does not advance sensor outage"
         );
     }
 }

@@ -415,6 +415,9 @@ fn with_devices(label: i64) -> Value {
              "device_id": 2, "since": minutes(40)},
             {"kind": "left_fabric", "name": "物置き1", "device_id": 19, "left_at": minutes(5 * 1440),
              "left_by": "event", "reason": "wrong_code"},
+            {"kind": "sensor_lost", "name": "寝室・温湿度計", "device_id": 6,
+             "since": minutes(25), "battery": 55},
+            {"kind": "sensor_battery", "name": "書斎・温湿度計", "device_id": 7, "battery": 15},
             {"kind": "meter_lost", "since": minutes(20), "trouble": "no_adapter", "battery": 55}]},
         "GET /api/pcs": [
             {"name": "ゲーム用のデスクトップPC（リビングのテレビの横の棚の中）", "sleeping": true},
@@ -458,22 +461,31 @@ async fn every_screen(ctx: Arc<Ctx>) {
                 "{path} at {width}px in the {theme}"
             );
         }
-        // What asks for the user on the home: each link is tall enough for a finger.
-        ctx.open("/").await;
-        let heights = ctx
-            .page
-            .until(
-                "the home lists what asks for the user",
-                "const links = [...document.querySelectorAll('[aria-label=\"要対応\"] a')]; \
-                 return links.length === 4 && links.map((a) => a.getBoundingClientRect().height);",
-                Value::Null,
-            )
-            .await;
-        for height in heights.as_array().expect("heights are a list") {
-            assert!(
-                height.as_f64().is_some_and(|h| h >= 44.0),
-                "a link of what asks for the user is {height}px tall at {width}px in the {theme}"
-            );
+        // What asks for the user on the home and on the meter's screen: each link is tall enough
+        // for a finger and shows the climate sensor alerts.
+        for (path, expected_links) in [("/", 6usize), ("/meter", 3usize)] {
+            ctx.open(path).await;
+            let heights = ctx
+                .page
+                .until(
+                    &format!("{path} lists what asks for the user"),
+                    &format!(
+                        "const links = [...document.querySelectorAll('[aria-label=\"要対応\"] a')]; \
+                         const texts = links.map((a) => a.textContent ?? ''); \
+                         return links.length === {expected_links} \
+                             && texts.some((t) => t.includes('寝室・温湿度計が')) \
+                             && texts.some((t) => t.includes('書斎・温湿度計の電池が残り15%です。')) \
+                             && links.map((a) => a.getBoundingClientRect().height);"
+                    ),
+                    Value::Null,
+                )
+                .await;
+            for height in heights.as_array().expect("heights are a list") {
+                assert!(
+                    height.as_f64().is_some_and(|h| h >= 44.0),
+                    "a link of what asks for the user on {path} is {height}px tall at {width}px in the {theme}"
+                );
+            }
         }
         // The air conditioner's settings, the light watch's history and the routines' runs and
         // definition, opened.
