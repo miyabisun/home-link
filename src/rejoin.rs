@@ -256,6 +256,23 @@ impl Pursuit {
         }
     }
 
+    fn advertising_reason(&self, at: i64) -> Option<Reason> {
+        // A failure stands while the light keeps advertising; the next try may clear it.
+        // So does a lost adapter while the tries are slowed, though Bluetooth was out between.
+        self.reason
+            .filter(|reason| {
+                matches!(
+                    reason,
+                    Reason::ConnectFailed | Reason::WrongCode | Reason::AdapterLost
+                )
+            })
+            .or_else(|| {
+                self.slowed_until
+                    .is_some_and(|until| at < until)
+                    .then_some(Reason::AdapterLost)
+            })
+    }
+
     /// Takes in a look at `at` from the stretch that began `since`: whether there is a code,
     /// whether Bluetooth worked, and whether the light's advertisement was heard.
     pub fn look(&mut self, at: i64, since: i64, code: bool, bluetooth: bool, heard: bool) {
@@ -274,20 +291,7 @@ impl Pursuit {
         } else if !bluetooth {
             Some(Reason::NoBluetooth)
         } else if self.advertising(at) {
-            // A failure stands while the light keeps advertising; the next try may clear it.
-            // So does a lost adapter while the tries are slowed, though Bluetooth was out between.
-            self.reason
-                .filter(|reason| {
-                    matches!(
-                        reason,
-                        Reason::ConnectFailed | Reason::WrongCode | Reason::AdapterLost
-                    )
-                })
-                .or_else(|| {
-                    self.slowed_until
-                        .is_some_and(|until| at < until)
-                        .then_some(Reason::AdapterLost)
-                })
+            self.advertising_reason(at)
         } else if self.reason == Some(Reason::WrongCode) {
             // Switching the light off and on does not help a wrong code; it stands until tried again.
             self.reason
@@ -302,6 +306,43 @@ impl Pursuit {
             // Unheard for a minute since it was heard, it left, or it was last tried (nothing
             // listens while trying).
             Some(Reason::NoAdvert)
+        } else {
+            self.reason
+        };
+        self.set(at, reason);
+    }
+
+    /// Takes in a look at `at` for a light still in the fabric (`down`): being powered off is
+    /// normal, so silence never becomes `NoAdvert` and a missing code never becomes `NoCode`.
+    /// Once a commissioning advertisement is heard, retries and backoff work as for a left light.
+    pub fn look_down(&mut self, at: i64, code: bool, bluetooth: bool, heard: bool) {
+        if self.rejoined {
+            return;
+        }
+        if heard && code {
+            self.advert_at = Some(at);
+        }
+        if self.slowed_until.is_some_and(|until| at >= until) {
+            self.slowed_until = None;
+        }
+        let reason = if !code {
+            None
+        } else if !bluetooth {
+            self.advertising(at).then_some(Reason::NoBluetooth)
+        } else if self.advertising(at) {
+            self.advertising_reason(at)
+        } else if self.reason == Some(Reason::WrongCode) {
+            self.reason
+        } else if self.reason.is_some()
+            && at
+                - [self.advert_at, self.attempted_at]
+                    .into_iter()
+                    .flatten()
+                    .max()
+                    .unwrap_or(at)
+                >= ADVERT_FRESH
+        {
+            None
         } else {
             self.reason
         };
@@ -889,5 +930,107 @@ mod tests {
             assert_eq!(Reason::parse(reason.as_str()), Some(reason), "{reason:?}");
         }
         assert_eq!(Reason::parse("other"), None, "unknown");
+    }
+
+    #[test]
+    fn a_down_light_without_advert_keeps_no_reason_and_never_asks() {
+        let mut pursuit = Pursuit::default();
+        for minute in 0..=30 {
+            let at = T0 + minute * 60;
+            pursuit.look_down(at, true, true, false);
+            assert_eq!(pursuit.reason, None, "silence is normal for a down light");
+            assert!(!pursuit.due(at), "never tried without an advertisement");
+            assert_eq!(pursuit.asks(at), None, "never alerts while silent");
+        }
+        // Missing code or unavailable Bluetooth also stay quiet when never heard.
+        pursuit.look_down(T0 + 2000, false, true, false);
+        assert_eq!(pursuit.reason, None, "no code on a down light stays quiet");
+        pursuit.look_down(T0 + 2010, true, false, false);
+        assert_eq!(
+            pursuit.reason, None,
+            "missing Bluetooth stays quiet when never heard"
+        );
+    }
+
+    #[test]
+    fn a_down_light_that_advertises_is_tried_and_retries_with_backoff() {
+        let mut pursuit = Pursuit::default();
+        pursuit.look_down(T0, true, true, false);
+        assert!(!pursuit.due(T0), "silent");
+
+        // Starts advertising for commissioning: tried immediately.
+        pursuit.look_down(T0 + 100, true, true, true);
+        assert_eq!(pursuit.reason, None, "ready to try");
+        assert!(pursuit.due(T0 + 100), "due as soon as heard");
+
+        // Failure follows existing exponential backoff.
+        pursuit.attempted(T0 + 140, Err(Reason::ConnectFailed));
+        pursuit.look_down(T0 + 169, true, true, true);
+        assert!(!pursuit.due(T0 + 169), "under 30 s since first failure");
+        pursuit.look_down(T0 + 170, true, true, true);
+        assert!(pursuit.due(T0 + 170), "due after 30 s");
+
+        // Bluetooth drops while advertising: blocks due until it returns.
+        pursuit.look_down(T0 + 175, true, false, false);
+        assert_eq!(pursuit.reason, Some(Reason::NoBluetooth), "bt lost");
+        assert!(!pursuit.due(T0 + 175), "not due without Bluetooth");
+        pursuit.look_down(T0 + 180, true, true, true);
+        assert!(pursuit.due(T0 + 180), "due again when Bluetooth returns");
+
+        // Wrong code waits 10 minutes.
+        pursuit.attempted(T0 + 200, Err(Reason::WrongCode));
+        pursuit.look_down(T0 + 799, true, true, true);
+        assert!(!pursuit.due(T0 + 799), "under 10 min after wrong code");
+        pursuit.look_down(T0 + 800, true, true, true);
+        assert!(pursuit.due(T0 + 800), "due after 10 min");
+
+        // Success marks rejoined.
+        pursuit.attempted(T0 + 830, Ok(()));
+        assert!(pursuit.rejoined, "rejoined");
+        assert!(!pursuit.due(T0 + 900), "done");
+    }
+
+    #[test]
+    fn a_down_light_that_stops_advertising_after_failure_clears_reason_without_no_advert() {
+        let mut pursuit = Pursuit::default();
+        pursuit.look_down(T0, true, true, true);
+        pursuit.attempted(T0 + 30, Err(Reason::ConnectFailed));
+        pursuit.look_down(T0 + 89, true, true, false);
+        assert_eq!(
+            pursuit.reason,
+            Some(Reason::ConnectFailed),
+            "within ADVERT_FRESH"
+        );
+        pursuit.look_down(T0 + 90, true, true, false);
+        assert_eq!(
+            pursuit.reason, None,
+            "clears to None instead of NoAdvert once quiet"
+        );
+        assert_eq!(pursuit.asks(T0 + 600), None, "never alerts");
+    }
+
+    #[test]
+    fn a_down_light_loses_adapter_twice_and_waits_half_an_hour() {
+        let mut pursuit = Pursuit::default();
+        pursuit.look_down(T0, true, true, true);
+        pursuit.attempted(T0 + 20, Err(Reason::AdapterLost));
+        pursuit.look_down(T0 + 50, true, true, true);
+        assert!(pursuit.due(T0 + 50), "first loss retries after 30 s");
+        pursuit.attempted(T0 + 60, Err(Reason::AdapterLost));
+        assert_eq!(
+            pursuit.slowed_until,
+            Some(T0 + 60 + ADAPTER_LOST_RETRY),
+            "two losses slow retries for 30 min"
+        );
+        pursuit.look_down(T0 + 60 + ADAPTER_LOST_RETRY - 1, true, true, true);
+        assert!(
+            !pursuit.due(T0 + 60 + ADAPTER_LOST_RETRY - 1),
+            "still slowed"
+        );
+        pursuit.look_down(T0 + 60 + ADAPTER_LOST_RETRY, true, true, true);
+        assert!(
+            pursuit.due(T0 + 60 + ADAPTER_LOST_RETRY),
+            "retries again after 30 min"
+        );
     }
 }

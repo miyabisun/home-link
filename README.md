@@ -229,6 +229,7 @@ home-linkは外へ知らせを送りません。userの操作が要る状態は�
 
 - 外れた時刻は、matterjs-serverが送るnodeの削除（`start_listening` の `node_removed`）を受けた時刻です。受けていなければ、毎分の確かめで見つけた時刻を使います。
 - 外れた照明がある間、home-linkはホストのBluetooth（BlueZ）で、登録を待つMatterの広告（サービス `0xFFF6`）を探し続けます。
+  応答が無い（`down`）台帳の照明でコードが保存されているものも同じように待ち受け、電源の入り切り等でリセットされて広告を出したときは自動で登録し直します（広告が聞こえない間は `no_advert` や要対応を出しません）。
   台帳のコードの識別子（discriminator。QRコードなら12ビットと製品、手動のコードなら上位4ビット）が合う広告を聞いたら、すぐにそのコードで登録し直します。
   home-link自身がmatterjs-serverのBLE Proxy（`MATTER_BLE_PROXY_URL`）のclientになり、電話のアプリと同じ役を務めます。電話のアプリでの登録もそのまま使えます。
   BlueZにはUUIDで絞らずにdiscoveryを頼み、聞いた広告からhome-linkが選びます。BlueZ 5.87は、UUIDを指定したdiscoveryの最中に広告を受けると落ちるためです（[bluez#2282](https://github.com/bluez/bluez/issues/2282)）。

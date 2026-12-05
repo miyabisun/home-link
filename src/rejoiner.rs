@@ -107,6 +107,28 @@ fn sought(state: &AppState, devices: &[i64]) -> Vec<(i64, Option<Sought>)> {
         .collect()
 }
 
+/// The lights to look for over Bluetooth: every light that left the fabric (even without a
+/// code, so `NoCode` is recorded), plus every `down` ledger light that holds a stored code.
+fn sought_targets(state: &AppState) -> Vec<(i64, Option<Sought>)> {
+    let (pursued, left) = {
+        let watch = state.watch.lock().expect(UNPOISONED);
+        let pursued = watch.pursued();
+        let left: Vec<i64> = pursued
+            .iter()
+            .copied()
+            .filter(|&id| watch.is_left(id))
+            .collect();
+        (pursued, left)
+    };
+    if pursued.is_empty() {
+        return Vec::new();
+    }
+    sought(state, &pursued)
+        .into_iter()
+        .filter(|(id, code)| left.contains(id) || code.is_some())
+        .collect()
+}
+
 /// Why the search opens its adapter again, for its log line.
 #[derive(Clone, Copy)]
 enum Why {
@@ -162,8 +184,8 @@ pub(crate) async fn run(state: &AppState) {
     let mut again: Option<(Why, String)> = None;
     let mut last_ended: Option<i64> = None;
     loop {
-        let pursued = state.watch.lock().expect(UNPOISONED).pursued();
-        if pursued.is_empty() {
+        let sought = sought_targets(state);
+        if sought.is_empty() {
             if let Some(ear) = ear.take() {
                 ear.radio.stop_scan().await;
                 tracing::info!("rejoin: no light to look for");
@@ -172,7 +194,6 @@ pub(crate) async fn run(state: &AppState) {
             tokio::time::sleep(IDLE).await;
             continue;
         }
-        let sought = sought(state, &pursued);
         if let Some(Ear {
             radio, quiet_since, ..
         }) = &ear
@@ -462,5 +483,61 @@ mod tests {
             run_attempt(Duration::from_secs(5), stop_tx, serve, work, lost, yielded).await;
 
         assert_eq!(outcome, AttemptOutcome::Done(Ok(())));
+    }
+
+    #[test]
+    fn sought_targets_includes_down_lights_only_when_they_have_a_code() {
+        let db = crate::open_db(":memory:").expect("db");
+        db.execute(
+            "INSERT INTO devices (id, vendor, serial_number, name, qr_payload)
+             VALUES (1, 'Repro', 'down-with-code', 'キッチン1', 'MT:Y.K9042C00KA0648G00'),
+                    (2, 'Repro', 'down-no-code', 'キッチン2', NULL),
+                    (3, 'Repro', 'left-no-code', '物置き1', NULL)",
+            [],
+        )
+        .expect("insert devices");
+        let home = crate::Home::new(db, None);
+        {
+            let mut watch = home.0.watch.lock().expect(crate::UNPOISONED);
+            watch.step(
+                1000,
+                Some(&[
+                    crate::watch::Seen {
+                        key: (10, 1),
+                        name: "キッチン1".into(),
+                        network: Some("thread"),
+                        device: Some(1),
+                        ignored: false,
+                        available: false,
+                        answered: None,
+                    },
+                    crate::watch::Seen {
+                        key: (11, 1),
+                        name: "キッチン2".into(),
+                        network: Some("thread"),
+                        device: Some(2),
+                        ignored: false,
+                        available: false,
+                        answered: None,
+                    },
+                ]),
+                &[crate::watch::Left {
+                    device: 3,
+                    name: "物置き1".into(),
+                    ..crate::watch::Left::default()
+                }],
+            );
+        }
+
+        let targets = super::sought_targets(&home.0);
+        let ids: Vec<(i64, bool)> = targets
+            .iter()
+            .map(|(id, sought)| (*id, sought.is_some()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![(1, true), (3, false)],
+            "down light with code and left light without code are kept; down light without code is skipped"
+        );
     }
 }

@@ -10,7 +10,7 @@
 //! A ledger light matterjs-server no longer serves has left the fabric: no reconnection brings
 //! it back, so it is watched by its ledger row until it is registered again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -395,16 +395,25 @@ impl Watch {
                 continue;
             }
             light.up_since = None;
-            light.outage.get_or_insert_with(|| {
+            if let Some(outage) = light.outage.as_mut() {
+                if outage.device_id.is_none() {
+                    outage.device_id = seen.device;
+                }
+                if outage.rejoin.still_gone(at) {
+                    step.changes.push(Change::Updated(outage.clone()));
+                }
+            } else {
                 let (cause, since) = if seen.available {
                     (Cause::NoAnswer, light.first_miss.unwrap_or(at))
                 } else {
                     (Cause::Unavailable, at)
                 };
-                let outage = Outage::new(Some(seen.key), &seen.name, seen.network, since, cause);
+                let mut outage =
+                    Outage::new(Some(seen.key), &seen.name, seen.network, since, cause);
+                outage.device_id = seen.device;
                 step.changes.push(Change::Down(outage.clone()));
-                outage
-            });
+                light.outage = Some(outage);
+            }
             if light
                 .last_reconnect
                 .is_none_or(|last| at - last >= RECONNECT_EVERY)
@@ -518,49 +527,87 @@ impl Watch {
         self.lights.get_mut(&key)?.outage.as_mut()
     }
 
+    fn down_outage_mut(&mut self, device: i64) -> Option<&mut Outage> {
+        self.lights
+            .values_mut()
+            .filter(|light| light.device == Some(device))
+            .find_map(|light| light.outage.as_mut())
+    }
+
+    /// Whether the ledger light `device` is confirmed out of the fabric (`left_fabric`).
+    #[must_use]
+    pub fn is_left(&self, device: i64) -> bool {
+        self.left.contains_key(&device)
+    }
+
     /// When the ledger light `device` left the fabric, while it is out of it.
     #[must_use]
     pub fn left_at(&self, device: i64) -> Option<i64> {
         self.left.get(&device).and_then(|outage| outage.left_at)
     }
 
-    /// The ledger rows of the lights out of the fabric, to look for.
+    /// The ledger rows of lights to look for over Bluetooth: those out of the fabric and those
+    /// currently down (which may have been factory-reset without `node_removed`).
     #[must_use]
     pub fn pursued(&self) -> Vec<i64> {
-        self.left
+        let mut devices: BTreeSet<i64> = self
+            .left
             .iter()
             .filter(|(_, outage)| !outage.rejoin.rejoined)
             .map(|(device, _)| *device)
-            .collect()
+            .collect();
+        for light in self.lights.values() {
+            if let (Some(device), Some(outage)) = (light.device, light.outage.as_ref())
+                && !outage.rejoin.rejoined
+            {
+                devices.insert(device);
+            }
+        }
+        devices.into_iter().collect()
     }
 
-    /// Takes in a look at `at` for the light that left as ledger row `device`: whether the ledger
+    /// Takes in a look at `at` for the light as ledger row `device`: whether the ledger
     /// holds its code, whether Bluetooth worked, and whether its advertisement was heard.
     pub fn look(&mut self, device: i64, at: i64, code: bool, bluetooth: bool, heard: bool) {
         if let Some(outage) = self.left.get_mut(&device) {
             let since = outage.left_at.unwrap_or(outage.started_at);
             outage.rejoin.look(at, since, code, bluetooth, heard);
+        } else if let Some(outage) = self.down_outage_mut(device) {
+            outage.rejoin.look_down(at, code, bluetooth, heard);
         }
     }
 
-    /// The lights that left to commission now, with when each was last tried.
+    /// The lights to commission now (both left and down), with when each was last tried.
     #[must_use]
     pub fn due(&self, at: i64) -> Vec<(i64, Option<i64>)> {
-        self.left
+        let mut due: BTreeMap<i64, Option<i64>> = self
+            .left
             .iter()
             .filter(|(_, outage)| outage.rejoin.due(at))
             .map(|(device, outage)| (*device, outage.rejoin.attempted_at))
-            .collect()
+            .collect();
+        for light in self.lights.values() {
+            if let (Some(device), Some(outage)) = (light.device, light.outage.as_ref())
+                && outage.rejoin.due(at)
+            {
+                due.entry(device).or_insert(outage.rejoin.attempted_at);
+            }
+        }
+        due.into_iter().collect()
     }
 
-    /// Records a commissioning of the light that left as ledger row `device`, ended at `at`.
+    /// Records a commissioning of the light as ledger row `device`, ended at `at`.
     pub fn attempted(
         &mut self,
         device: i64,
         at: i64,
         result: Result<(), Reason>,
     ) -> Option<Change> {
-        let outage = self.left.get_mut(&device)?;
+        let outage = if let Some(outage) = self.left.get_mut(&device) {
+            outage
+        } else {
+            self.down_outage_mut(device)?
+        };
         outage.rejoin.attempted(at, result);
         Some(Change::Updated(outage.clone()))
     }
@@ -1717,6 +1764,142 @@ mod tests {
         assert!(
             matches!(all.last(), Some((30, Change::Up(o))) if o.started_at == minute(0)),
             "{all:?}"
+        );
+    }
+
+    #[test]
+    fn a_down_ledger_light_is_pursued_and_rejoined_without_no_advert_alert() {
+        let mut watch = Watch::default();
+        // Node 29 (ledger row STORAGE) goes down (unavailable), still in fabric (not in left).
+        run_left(&mut watch, 0, 1, |_| {
+            Some((vec![ledger_light(29, "キッチン1", false), other()], vec![]))
+        });
+        assert_eq!(
+            watch.pursued(),
+            vec![STORAGE],
+            "down ledger light is pursued"
+        );
+        assert!(!watch.is_left(STORAGE), "still down, not left_fabric");
+
+        // Unheard for 10 minutes: no no_advert reason, no due, no Left attention.
+        for n in 1..=10 {
+            watch.look(STORAGE, minute(n), true, true, false);
+        }
+        assert_eq!(watch.due(minute(10)), vec![], "not advertising");
+        let down = watch
+            .status()
+            .lights
+            .into_iter()
+            .find(|l| l.device_id == Some(STORAGE))
+            .expect("watched");
+        assert_eq!(down.state, "down", "still down");
+        assert_eq!(
+            down.outage.as_ref().expect("outage").rejoin.reason,
+            None,
+            "no no_advert reason while silent"
+        );
+        assert!(
+            !watch
+                .attention(minute(10))
+                .iter()
+                .any(|item| matches!(item, Attention::Left { .. })),
+            "no left_fabric alert for silent down light"
+        );
+
+        // Commissioning advertisement heard: due immediately and recommissioned.
+        watch.look(STORAGE, minute(11), true, true, true);
+        assert_eq!(
+            watch.due(minute(11)),
+            vec![(STORAGE, None)],
+            "due once advertising"
+        );
+        let change = watch.attempted(STORAGE, minute(12), Ok(()));
+        assert!(
+            matches!(&change, Some(Change::Updated(o)) if o.rejoin.rejoined && o.rejoin.attempts == 1 && o.device_id == Some(STORAGE)),
+            "rejoin attempt persisted on down outage: {change:?}"
+        );
+        assert_eq!(
+            watch.pursued(),
+            Vec::<i64>::new(),
+            "rejoined: stops pursuing"
+        );
+        assert_eq!(watch.due(minute(12)), vec![], "not retried after success");
+
+        // Next check: old node 29 was removed and new node 31 serves STORAGE connected.
+        let steps = run_left(&mut watch, 13, 13, |_| {
+            Some((vec![ledger_light(31, "キッチン1", true), other()], vec![]))
+        });
+        let up = changes(&steps)
+            .into_iter()
+            .find_map(|(_, c)| match c {
+                Change::Up(o) => Some(o),
+                _ => None,
+            })
+            .expect("old outage closed");
+        assert_eq!(up.node_id, Some(29), "old node");
+        assert!(up.rejoin.rejoined, "rejoin recorded in closed outage");
+        assert_eq!(up.rejoin.attempts, 1, "attempt count recorded");
+    }
+
+    #[test]
+    fn a_down_ledger_light_still_down_after_rejoin_is_pursued_again() {
+        let mut watch = Watch::default();
+        run_left(&mut watch, 0, 1, |_| {
+            Some((vec![ledger_light(29, "キッチン1", false), other()], vec![]))
+        });
+        watch.look(STORAGE, minute(2), true, true, true);
+        watch.attempted(STORAGE, minute(2) + 30, Ok(()));
+        assert_eq!(watch.pursued(), Vec::<i64>::new(), "rejoined");
+
+        // Next check at minute 3 still sees node 29 down: pursued again.
+        run_left(&mut watch, 3, 3, |_| {
+            Some((vec![ledger_light(29, "キッチン1", false), other()], vec![]))
+        });
+        assert_eq!(
+            watch.pursued(),
+            vec![STORAGE],
+            "still down after rejoin: pursued again"
+        );
+    }
+
+    #[test]
+    fn a_down_ledger_light_keeps_device_id_across_restart() {
+        let mut before = Watch::default();
+        let steps = run_left(&mut before, 0, 1, |_| {
+            Some((vec![ledger_light(29, "キッチン1", false), other()], vec![]))
+        });
+        let down = changes(&steps)
+            .into_iter()
+            .find_map(|(_, c)| match c {
+                Change::Down(o) => Some(o),
+                _ => None,
+            })
+            .expect("down outage");
+        assert_eq!(
+            down.device_id,
+            Some(STORAGE),
+            "device_id saved on down outage"
+        );
+
+        let mut after = Watch::default();
+        after.resume(vec![down]);
+        assert_eq!(
+            after.pursued(),
+            vec![STORAGE],
+            "down ledger light is pursued immediately after restart"
+        );
+    }
+
+    #[test]
+    fn a_down_light_outside_ledger_is_not_pursued() {
+        let mut watch = Watch::default();
+        run(&mut watch, 0, 1, |_| {
+            Some(vec![light(52, "物置き2", false, None)])
+        });
+        assert_eq!(
+            watch.pursued(),
+            Vec::<i64>::new(),
+            "non-ledger down light is not pursued"
         );
     }
 }
