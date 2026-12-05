@@ -389,18 +389,140 @@ fn heard(properties: &HashMap<String, OwnedValue>) -> Option<Heard> {
     })
 }
 
+/// Which `BlueZ` Bluetooth adapter to pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterSelector {
+    /// A `BlueZ` adapter object name such as `hci1`.
+    Name(String),
+    /// A controller Bluetooth address in upper-case `AA:BB:CC:DD:EE:FF` form.
+    Address(String),
+}
+
+impl AdapterSelector {
+    /// Parses an adapter name (`hci1`) or Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`).
+    /// Empty or whitespace-only input returns `None` (default: first adapter).
+    #[must_use]
+    pub(crate) fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        crate::meter::address(trimmed)
+            .map(Self::Address)
+            .or_else(|| Some(Self::Name(trimmed.to_owned())))
+    }
+}
+
+impl std::fmt::Display for AdapterSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(value) | Self::Address(value) => f.write_str(value),
+        }
+    }
+}
+
+/// Resolves the meter and rejoiner adapter selectors from `BLUETOOTH_ADAPTER` and
+/// `REJOIN_BLUETOOTH_ADAPTER`.
+#[must_use]
+pub(crate) fn resolve_adapter_selectors(
+    bluetooth: Option<&str>,
+    rejoin: Option<&str>,
+) -> (Option<AdapterSelector>, Option<AdapterSelector>) {
+    let shared = bluetooth.and_then(AdapterSelector::parse);
+    let rejoin = rejoin
+        .and_then(AdapterSelector::parse)
+        .or_else(|| shared.clone());
+    (shared, rejoin)
+}
+
+/// One `BlueZ` adapter known to `GetManagedObjects`, for pure selection logic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdapterInfo<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) address: Option<&'a str>,
+}
+
+/// Picks the adapter matching `selector`, or the first adapter by path when `selector` is `None`.
+/// Returns `None` if `selector` does not match any present adapter — never falls back to another.
+#[must_use]
+pub(crate) fn select_adapter<'a>(
+    adapters: &[AdapterInfo<'a>],
+    selector: Option<&AdapterSelector>,
+) -> Option<&'a str> {
+    adapters
+        .iter()
+        .filter(|adapter| match selector {
+            None => true,
+            Some(AdapterSelector::Name(name)) => {
+                adapter.path.rsplit('/').next() == Some(name.as_str())
+            }
+            Some(AdapterSelector::Address(target)) => {
+                adapter.address.and_then(crate::meter::address).as_deref() == Some(target.as_str())
+            }
+        })
+        .map(|adapter| adapter.path)
+        .min()
+}
+
+/// Picks the `BlueZ` adapter matching `selector`, or the first one by path when `selector` is `None`.
+#[must_use]
+pub(crate) fn pick_adapter<'a>(
+    objects: &'a Objects,
+    selector: Option<&AdapterSelector>,
+) -> Option<(&'a OwnedObjectPath, &'a HashMap<String, OwnedValue>)> {
+    let candidates: Vec<(
+        AdapterInfo<'_>,
+        &'a OwnedObjectPath,
+        &'a HashMap<String, OwnedValue>,
+    )> = objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let props = interfaces.get(ADAPTER)?;
+            let address = props.get("Address").and_then(|value| match unwrap(value) {
+                Variant::Str(address) => Some(address.as_str()),
+                _ => None,
+            });
+            Some((
+                AdapterInfo {
+                    path: path.as_str(),
+                    address,
+                },
+                path,
+                props,
+            ))
+        })
+        .collect();
+    let infos: Vec<AdapterInfo<'_>> = candidates.iter().map(|(info, _, _)| *info).collect();
+    let chosen = select_adapter(&infos, selector)?;
+    candidates
+        .into_iter()
+        .find(|(info, _, _)| info.path == chosen)
+        .map(|(_, path, props)| (path, props))
+}
+
+/// Checks whether the controller at an adapter path still has the expected Bluetooth address.
+#[must_use]
+pub(crate) fn adapter_matches_address(expected: Option<&str>, actual: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    actual.and_then(crate::meter::address).as_deref() == Some(expected)
+}
+
 /// One adapter, through `BlueZ`.
 pub(crate) struct Radio {
     bus: Connection,
     adapter: String,
+    /// Controller address when opened, so a different adapter reusing the same `hciN` is detected.
+    address: Option<String>,
 }
 
 impl Radio {
-    /// The adapter named `name` (`hci1`), else the first one.
+    /// The adapter matching `selector` (by name `hci1` or MAC address), else the first one.
     ///
     /// # Errors
     /// When the system bus or `BlueZ` does not answer, or there is no such adapter.
-    pub async fn open(name: Option<&str>) -> zbus::Result<Self> {
+    pub async fn open(selector: Option<&AdapterSelector>) -> zbus::Result<Self> {
         let bus = tokio::time::timeout(
             DBUS_TIMEOUT,
             zbus::connection::Builder::system()?
@@ -410,38 +532,36 @@ impl Radio {
         .await
         .map_err(|_| zbus::Error::Failure("the system bus did not answer in time".into()))??;
         let objects = objects(&bus).await?;
-        let adapter = objects
-            .iter()
-            .filter(|(_, interfaces)| interfaces.contains_key(ADAPTER))
-            .map(|(path, _)| path.as_str())
-            .filter(|path| name.is_none_or(|name| path.rsplit('/').next() == Some(name)))
-            .min()
-            .ok_or_else(|| {
-                zbus::Error::Failure(format!(
-                    "no Bluetooth adapter{}",
-                    name.map(|name| format!(" {name}")).unwrap_or_default()
-                ))
-            })?
-            .to_owned();
-        let radio = Self { bus, adapter };
-        if !flag(&radio.adapter_properties().await?, "Powered") {
+        let (path, _) = pick_adapter(&objects, selector).ok_or_else(|| {
+            zbus::Error::Failure(format!(
+                "no Bluetooth adapter{}",
+                selector
+                    .map(|selector| format!(" {selector}"))
+                    .unwrap_or_default()
+            ))
+        })?;
+        let adapter = path.as_str().to_owned();
+        let mut radio = Self {
+            bus,
+            adapter,
+            address: None,
+        };
+        let properties = radio.adapter_properties().await?;
+        if !flag(&properties, "Powered") {
             return Err(zbus::Error::Failure(format!(
                 "{} is powered off",
                 radio.name()
             )));
         }
+        radio.address = text(&properties, "Address").and_then(|addr| crate::meter::address(&addr));
         Ok(radio)
     }
 
-    /// Whether this is the first adapter, the one the meter listens on.
-    pub async fn is_first(&self) -> bool {
+    /// Whether this adapter is the one `selector` chooses (used to check if the meter shares it).
+    pub async fn is_selected_by(&self, selector: Option<&AdapterSelector>) -> bool {
         objects(&self.bus).await.is_ok_and(|objects| {
-            objects
-                .iter()
-                .filter(|(_, interfaces)| interfaces.contains_key(ADAPTER))
-                .map(|(path, _)| path.as_str())
-                .min()
-                == Some(self.adapter.as_str())
+            pick_adapter(&objects, selector)
+                .is_some_and(|(path, _)| path.as_str() == self.adapter.as_str())
         })
     }
 
@@ -514,10 +634,14 @@ impl Radio {
         Ok(futures_util::stream::select(changed, objects).boxed())
     }
 
-    /// Whether the adapter is still in `BlueZ`: not once it was unplugged or reset, nor when
-    /// `BlueZ` does not answer.
+    /// Whether the same adapter is still in `BlueZ` at its path: not once it was unplugged,
+    /// reset, replaced by another controller at the same `hciN`, nor when `BlueZ` does not answer.
     pub async fn present(&self) -> bool {
-        self.adapter_properties().await.is_ok()
+        let Ok(properties) = self.adapter_properties().await else {
+            return false;
+        };
+        let actual = text(&properties, "Address");
+        adapter_matches_address(self.address.as_deref(), actual.as_deref())
     }
 
     /// Returns once the adapter goes from `BlueZ`: on its signal, or when asked every
@@ -1545,5 +1669,203 @@ mod tests {
             );
         }
         assert_eq!(decode_base64("not base64!"), None, "rejected");
+    }
+
+    fn adapter_object(
+        address: Option<&str>,
+        powered: bool,
+        discovering: bool,
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        let mut props = HashMap::new();
+        if let Some(addr) = address {
+            props.insert(
+                "Address".into(),
+                OwnedValue::from(zbus::zvariant::Str::from(addr)),
+            );
+        }
+        props.insert("Powered".into(), OwnedValue::from(powered));
+        props.insert("Discovering".into(), OwnedValue::from(discovering));
+        HashMap::from([(ADAPTER.into(), props)])
+    }
+
+    #[test]
+    fn adapter_selector_parses_names_and_addresses() {
+        assert_eq!(
+            AdapterSelector::parse("hci1"),
+            Some(AdapterSelector::Name("hci1".into())),
+            "name"
+        );
+        assert_eq!(
+            AdapterSelector::parse(" 11:22:33:44:55:aa "),
+            Some(AdapterSelector::Address("11:22:33:44:55:AA".into())),
+            "address trimmed and upper-cased"
+        );
+        assert_eq!(AdapterSelector::parse(""), None, "empty");
+        assert_eq!(AdapterSelector::parse("   "), None, "whitespace");
+    }
+
+    #[test]
+    fn select_adapter_by_address_survives_hci_renumbering() {
+        let ax200 = AdapterSelector::parse("11:22:33:44:55:66").expect("valid address");
+        let before = [
+            AdapterInfo {
+                path: "/org/bluez/hci0",
+                address: Some("11:22:33:44:55:66"),
+            },
+            AdapterInfo {
+                path: "/org/bluez/hci1",
+                address: Some("AA:BB:CC:DD:EE:FF"),
+            },
+        ];
+        assert_eq!(
+            select_adapter(&before, Some(&ax200)),
+            Some("/org/bluez/hci0"),
+            "initial hci0"
+        );
+
+        let after_renumber = [
+            AdapterInfo {
+                path: "/org/bluez/hci0",
+                address: Some("AA:BB:CC:DD:EE:FF"),
+            },
+            AdapterInfo {
+                path: "/org/bluez/hci2",
+                address: Some("11:22:33:44:55:66"),
+            },
+        ];
+        assert_eq!(
+            select_adapter(&after_renumber, Some(&ax200)),
+            Some("/org/bluez/hci2"),
+            "follows address after renumbering"
+        );
+    }
+
+    #[test]
+    fn select_adapter_without_selector_keeps_first_adapter() {
+        let adapters = [
+            AdapterInfo {
+                path: "/org/bluez/hci1",
+                address: Some("AA:BB:CC:DD:EE:FF"),
+            },
+            AdapterInfo {
+                path: "/org/bluez/hci0",
+                address: Some("11:22:33:44:55:66"),
+            },
+        ];
+        assert_eq!(
+            select_adapter(&adapters, None),
+            Some("/org/bluez/hci0"),
+            "default picks first by path"
+        );
+        assert_eq!(select_adapter(&[], None), None, "no adapters");
+    }
+
+    #[test]
+    fn select_adapter_never_steals_another_adapter_when_missing() {
+        let only_ub500 = [AdapterInfo {
+            path: "/org/bluez/hci0",
+            address: Some("AA:BB:CC:DD:EE:FF"),
+        }];
+        let ax200 = AdapterSelector::parse("11:22:33:44:55:66").expect("valid address");
+        let hci1 = AdapterSelector::parse("hci1").expect("valid name");
+        assert_eq!(
+            select_adapter(&only_ub500, Some(&ax200)),
+            None,
+            "must not steal UB500 while AX200 is absent"
+        );
+        assert_eq!(
+            select_adapter(&only_ub500, Some(&hci1)),
+            None,
+            "must not steal hci0 when hci1 is absent"
+        );
+    }
+
+    #[test]
+    fn pick_adapter_reads_address_from_bluez_objects() {
+        let mut objects: Objects = HashMap::new();
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").expect("path"),
+            adapter_object(Some("AA:BB:CC:DD:EE:FF"), true, false),
+        );
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci2").expect("path"),
+            adapter_object(Some("11:22:33:44:55:66"), true, true),
+        );
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_11_22_33_44_55_66").expect("path"),
+            HashMap::from([(
+                DEVICE.into(),
+                HashMap::from([(
+                    "Address".into(),
+                    OwnedValue::from(zbus::zvariant::Str::from("11:22:33:44:55:66")),
+                )]),
+            )]),
+        );
+        let ax200 = AdapterSelector::parse("11:22:33:44:55:66").expect("address");
+        assert_eq!(
+            pick_adapter(&objects, Some(&ax200)).map(|(path, _)| path.as_str()),
+            Some("/org/bluez/hci2"),
+            "matches adapter by address and ignores Device1"
+        );
+        assert_eq!(
+            pick_adapter(&objects, None).map(|(path, _)| path.as_str()),
+            Some("/org/bluez/hci0"),
+            "default picks first adapter"
+        );
+        let missing = AdapterSelector::parse("99:88:77:66:55:44").expect("address");
+        assert!(
+            pick_adapter(&objects, Some(&missing)).is_none(),
+            "missing address returns None"
+        );
+    }
+
+    #[test]
+    fn adapter_identity_detects_swap_on_same_path() {
+        assert!(
+            adapter_matches_address(Some("11:22:33:44:55:66"), Some("11:22:33:44:55:66")),
+            "same address"
+        );
+        assert!(
+            adapter_matches_address(Some("11:22:33:44:55:AA"), Some("11:22:33:44:55:aa")),
+            "case insensitive"
+        );
+        assert!(
+            !adapter_matches_address(Some("11:22:33:44:55:66"), Some("AA:BB:CC:DD:EE:FF")),
+            "different adapter took same hci path"
+        );
+        assert!(
+            !adapter_matches_address(Some("11:22:33:44:55:66"), None),
+            "address vanished"
+        );
+        assert!(
+            adapter_matches_address(None, Some("AA:BB:CC:DD:EE:FF")),
+            "no expected address"
+        );
+    }
+
+    #[test]
+    fn resolve_adapter_selectors_shares_bluetooth_adapter_and_allows_rejoin_override() {
+        assert_eq!(
+            resolve_adapter_selectors(None, None),
+            (None, None),
+            "both unset"
+        );
+        let ax200 = Some(AdapterSelector::Address("11:22:33:44:55:66".into()));
+        let ub500 = Some(AdapterSelector::Address("AA:BB:CC:DD:EE:FF".into()));
+        assert_eq!(
+            resolve_adapter_selectors(Some("11:22:33:44:55:66"), None),
+            (ax200.clone(), ax200.clone()),
+            "shared adapter applies to both meter and rejoin"
+        );
+        assert_eq!(
+            resolve_adapter_selectors(Some("11:22:33:44:55:66"), Some("aa:bb:cc:dd:ee:ff")),
+            (ax200, ub500),
+            "rejoin overrides shared adapter"
+        );
+        assert_eq!(
+            resolve_adapter_selectors(None, Some("hci1")),
+            (None, Some(AdapterSelector::Name("hci1".into()))),
+            "legacy REJOIN_BLUETOOTH_ADAPTER only"
+        );
     }
 }

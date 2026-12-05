@@ -148,14 +148,26 @@ async fn serve(config_path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let env = |name| {
         std::env::var(name)
             .ok()
-            .filter(|value: &String| !value.is_empty())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     };
-    let adapter = env("REJOIN_BLUETOOTH_ADAPTER");
+    let bluetooth_adapter = env("BLUETOOTH_ADAPTER");
+    let rejoin_adapter = env("REJOIN_BLUETOOTH_ADAPTER");
+    if let Some(adapter) = bluetooth_adapter.as_deref() {
+        info!(adapter, "Bluetooth adapter set");
+    }
     info!(
-        adapter = adapter.as_deref().unwrap_or("first"),
+        adapter = rejoin_adapter
+            .as_deref()
+            .or(bluetooth_adapter.as_deref())
+            .unwrap_or("first"),
         "lights that leave are looked for over Bluetooth"
     );
-    home = home.with_rejoin(adapter, env("MATTER_BLE_PROXY_URL"));
+    home = home.with_bluetooth_adapters(
+        bluetooth_adapter.as_deref(),
+        rejoin_adapter.as_deref(),
+        env("MATTER_BLE_PROXY_URL"),
+    );
 
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port::from_env()?));
     let listener = TcpListener::bind(bind_addr).await?;

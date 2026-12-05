@@ -265,7 +265,7 @@ mod tests {
     async fn without_a_meter_nothing_is_done_to_bluetooth() {
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            super::super::receive(&super::super::Meter::new(None), || 0),
+            super::super::receive(&super::super::Meter::new(None), None, || 0),
         )
         .await
         .expect("returns at once without reaching BlueZ");

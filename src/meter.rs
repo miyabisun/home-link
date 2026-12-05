@@ -4,6 +4,7 @@
 
 pub mod care;
 
+use crate::ble_proxy::{AdapterSelector, pick_adapter};
 use care::{Adapter, Care, Mend, Sight};
 
 use std::{collections::HashMap, sync::Mutex, time::Duration};
@@ -17,7 +18,7 @@ use zbus::{
     fdo::PropertiesProxy,
     message::Type,
     names::InterfaceName,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
 };
 
 /// The meter's model byte in its `fd3d` service data: `'5'`.
@@ -225,17 +226,17 @@ impl Meter {
 
 /// Listens to the configured meter forever; without one it returns at once.
 /// A missing bus, or one that goes away, is tried again a minute later.
-pub(crate) async fn receive(meter: &Meter, clock: fn() -> i64) {
+pub(crate) async fn receive(meter: &Meter, selector: Option<&AdapterSelector>, clock: fn() -> i64) {
     let Some(address) = meter.address() else {
         return;
     };
     let device = format!("/dev_{}", address.replace(':', "_"));
     let mut logged = Logged::default();
     loop {
-        if let Err(error) = listen(meter, &device, clock, &mut logged).await {
+        if let Err(error) = listen(meter, &device, selector, clock, &mut logged).await {
             tracing::warn!(%error, "meter: Bluetooth unavailable, trying again in a minute");
             let sight = Sight::NoBluetooth;
-            logged.sight(sight);
+            logged.sight(sight, None);
             meter.look(clock(), meter.held(), sight);
         }
         tokio::time::sleep(RETRY).await;
@@ -247,9 +248,24 @@ enum Event {
     Check,
 }
 
+/// Checks whether a `BlueZ` signal path belongs to `device_suffix` directly under `adapter_path`.
+fn signal_matches_adapter(
+    signal_path: &str,
+    device_suffix: &str,
+    adapter_path: Option<&str>,
+) -> bool {
+    let Some(adapter_path) = adapter_path else {
+        return false;
+    };
+    signal_path
+        .strip_prefix(adapter_path)
+        .is_some_and(|rest| rest == device_suffix)
+}
+
 async fn listen(
     meter: &Meter,
     device: &str,
+    selector: Option<&AdapterSelector>,
     clock: fn() -> i64,
     logged: &mut Logged,
 ) -> zbus::Result<()> {
@@ -274,6 +290,7 @@ async fn listen(
     let mut heard = clock();
     // When the meter was last heard, for the log line once it is heard again.
     let mut last_reading = None;
+    let mut current_adapter: Option<OwnedObjectPath> = None;
     loop {
         let event = tokio::select! {
             signal = signals.next() => Event::Signal(signal),
@@ -287,7 +304,13 @@ async fn listen(
                 let Some(path) = signal
                     .header()
                     .path()
-                    .filter(|p| p.ends_with(device))
+                    .filter(|p| {
+                        signal_matches_adapter(
+                            p.as_str(),
+                            device,
+                            current_adapter.as_deref().map(ObjectPath::as_str),
+                        )
+                    })
                     .cloned()
                 else {
                     continue;
@@ -305,8 +328,9 @@ async fn listen(
             }
             Event::Check => {
                 let held = *busy.borrow_and_update() > 0;
-                let (sight, path) = sense(&bus).await?;
-                logged.sight(sight);
+                let (sight, path) = sense(&bus, selector).await?;
+                current_adapter.clone_from(&path);
+                logged.sight(sight, path.as_deref().map(ObjectPath::as_str));
                 let mend = meter.look(clock(), held, sight);
                 let (Some(path), Sight::Adapter(adapter)) = (path, sight) else {
                     continue;
@@ -335,23 +359,31 @@ async fn listen(
 #[derive(Default)]
 struct Logged {
     sight: Option<Sight>,
+    adapter: Option<String>,
     mend_failed: bool,
     discovery_failed: bool,
 }
 
 impl Logged {
     /// The adapter's state as of the latest look.
-    fn sight(&mut self, sight: Sight) {
+    fn sight(&mut self, sight: Sight, path: Option<&str>) {
         let state = |sight: Sight| match sight {
             Sight::NoBluetooth => "no_bluetooth",
             Sight::NoAdapter => "no_adapter",
             Sight::Adapter(Adapter { powered: false, .. }) => "powered_off",
             Sight::Adapter(Adapter { powered: true, .. }) => "powered_on",
         };
-        if self.sight.is_none_or(|seen| state(seen) != state(sight)) {
-            tracing::info!(state = state(sight), "meter: adapter changed");
+        let state_changed = self.sight.is_none_or(|seen| state(seen) != state(sight));
+        let path_changed = self.adapter.as_deref() != path;
+        if state_changed || path_changed {
+            tracing::info!(
+                state = state(sight),
+                adapter = path.unwrap_or("none"),
+                "meter: adapter changed"
+            );
         }
         self.sight = Some(sight);
+        self.adapter = path.map(str::to_owned);
     }
 
     /// Each power on or power cycle done; of those failing in a row, the first.
@@ -384,30 +416,37 @@ impl Logged {
     }
 }
 
-/// The first adapter and what it is doing, as `BlueZ` says.
-async fn sense(bus: &Connection) -> zbus::Result<(Sight, Option<OwnedObjectPath>)> {
-    let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> =
-        Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")
-            .await?
-            .call("GetManagedObjects", &())
-            .await?;
+/// Reads the selected adapter's state from `BlueZ` managed objects.
+fn sense_from_objects(
+    objects: &HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>,
+    selector: Option<&AdapterSelector>,
+) -> (Sight, Option<OwnedObjectPath>) {
     let flag = |properties: &HashMap<String, OwnedValue>, name: &str| {
         properties
             .get(name)
             .and_then(|value| bool::try_from(value).ok())
             .unwrap_or(false)
     };
-    Ok(objects
-        .iter()
-        .filter_map(|(path, interfaces)| Some((path, interfaces.get(ADAPTER)?)))
-        .min_by_key(|(path, _)| path.as_str())
-        .map_or((Sight::NoAdapter, None), |(path, properties)| {
-            let adapter = Adapter {
-                powered: flag(properties, "Powered"),
-                discovering: flag(properties, "Discovering"),
-            };
-            (Sight::Adapter(adapter), Some(path.clone()))
-        }))
+    pick_adapter(objects, selector).map_or((Sight::NoAdapter, None), |(path, properties)| {
+        let adapter = Adapter {
+            powered: flag(properties, "Powered"),
+            discovering: flag(properties, "Discovering"),
+        };
+        (Sight::Adapter(adapter), Some(path.clone()))
+    })
+}
+
+/// The selected adapter (or first adapter by default) and what it is doing, as `BlueZ` says.
+async fn sense(
+    bus: &Connection,
+    selector: Option<&AdapterSelector>,
+) -> zbus::Result<(Sight, Option<OwnedObjectPath>)> {
+    let objects: HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>> =
+        Proxy::new(bus, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")
+            .await?
+            .call("GetManagedObjects", &())
+            .await?;
+    Ok(sense_from_objects(&objects, selector))
 }
 
 /// Powers the adapter at `path` on, or off and on again.
@@ -707,6 +746,111 @@ mod tests {
             parse(&[0x35, 0x00, 0x4a], &full[..14]),
             None,
             "no CO2 bytes"
+        );
+    }
+
+    fn adapter_entry(
+        address: &str,
+        powered: bool,
+        discovering: bool,
+    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        let mut props = HashMap::new();
+        props.insert(
+            "Address".into(),
+            OwnedValue::from(zbus::zvariant::Str::from(address)),
+        );
+        props.insert("Powered".into(), OwnedValue::from(powered));
+        props.insert("Discovering".into(), OwnedValue::from(discovering));
+        HashMap::from([(ADAPTER.into(), props)])
+    }
+
+    #[test]
+    fn sense_from_objects_follows_address_and_waits_when_missing() {
+        let ax200 =
+            crate::ble_proxy::AdapterSelector::parse("11:22:33:44:55:66").expect("valid address");
+        let mut objects = HashMap::new();
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").expect("path"),
+            adapter_entry("AA:BB:CC:DD:EE:FF", true, true),
+        );
+        objects.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci2").expect("path"),
+            adapter_entry("11:22:33:44:55:66", true, false),
+        );
+
+        let (sight, path) = sense_from_objects(&objects, Some(&ax200));
+        assert_eq!(
+            sight,
+            Sight::Adapter(Adapter {
+                powered: true,
+                discovering: false,
+            }),
+            "reads properties of matching adapter"
+        );
+        assert_eq!(
+            path.as_deref().map(ObjectPath::as_str),
+            Some("/org/bluez/hci2"),
+            "picks renumbered hci2 by address"
+        );
+
+        let (default_sight, default_path) = sense_from_objects(&objects, None);
+        assert_eq!(
+            default_sight,
+            Sight::Adapter(Adapter {
+                powered: true,
+                discovering: true,
+            }),
+            "default picks first adapter"
+        );
+        assert_eq!(
+            default_path.as_deref().map(ObjectPath::as_str),
+            Some("/org/bluez/hci0"),
+            "first adapter path"
+        );
+
+        objects.remove(&OwnedObjectPath::try_from("/org/bluez/hci2").expect("path"));
+        let (missing_sight, missing_path) = sense_from_objects(&objects, Some(&ax200));
+        assert_eq!(
+            missing_sight,
+            Sight::NoAdapter,
+            "reports no adapter while target is absent"
+        );
+        assert_eq!(
+            missing_path, None,
+            "never steals UB500 when target adapter is absent"
+        );
+    }
+
+    #[test]
+    fn signal_matches_only_active_adapter() {
+        let dev = "/dev_AA_BB_CC_DD_EE_01";
+        assert!(
+            signal_matches_adapter(
+                "/org/bluez/hci2/dev_AA_BB_CC_DD_EE_01",
+                dev,
+                Some("/org/bluez/hci2")
+            ),
+            "matches selected adapter"
+        );
+        assert!(
+            !signal_matches_adapter(
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+                dev,
+                Some("/org/bluez/hci2")
+            ),
+            "ignores another adapter"
+        );
+        assert!(
+            !signal_matches_adapter("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01", dev, None),
+            "ignores signals while target adapter is absent"
+        );
+        assert!(
+            !signal_matches_adapter(
+                "/org/bluez/hci2/dev_AA_BB_CC_DD_EE_01/service000a",
+                dev,
+                Some("/org/bluez/hci2")
+            ),
+            "ignores child service paths"
         );
     }
 }

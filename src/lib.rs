@@ -498,8 +498,10 @@ struct AppState {
     watch: Mutex<watch::Watch>,
     /// The nodes matterjs-server sent it removed, and when.
     removed: Mutex<Vec<(u64, i64)>>,
-    /// The Bluetooth adapter lights that left are looked for on (`hci1`), else the first one.
-    bluetooth_adapter: Option<String>,
+    /// The Bluetooth adapter the meter listens on (name or MAC address), else the first one.
+    meter_adapter: Option<ble_proxy::AdapterSelector>,
+    /// The Bluetooth adapter lights that left are looked for on (name or MAC address), else the first one.
+    bluetooth_adapter: Option<ble_proxy::AdapterSelector>,
     /// matterjs-server's BLE proxy, else the one beside its WebSocket API.
     ble_proxy_url: Option<String>,
     /// The PCs connected over a WebSocket now; kept in memory only.
@@ -607,6 +609,7 @@ impl Home {
             outdoor: Mutex::new(None),
             watch: Mutex::new(watch::Watch::default()),
             removed: Mutex::new(Vec::new()),
+            meter_adapter: None,
             bluetooth_adapter: None,
             ble_proxy_url: None,
             pcs: pc::Pcs::default(),
@@ -615,18 +618,36 @@ impl Home {
         }))
     }
 
-    /// Sets the Bluetooth adapter (`hci1`) lights that left are looked for on, and the BLE proxy
-    /// of matterjs-server they are commissioned again through; `None` for the first adapter
-    /// and the proxy beside the WebSocket API.
+    /// Sets the Bluetooth adapters for the meter and light rejoiner (each a name like `hci1` or
+    /// MAC address like `AA:BB:CC:DD:EE:FF`), and matterjs-server's BLE proxy URL. When `rejoin`
+    /// is unset, it falls back to `shared`; unset selectors use the first adapter.
     ///
     /// # Panics
     /// Panics once the router or a clone shares this `Home`.
     #[must_use]
-    pub fn with_rejoin(mut self, adapter: Option<String>, proxy: Option<String>) -> Self {
+    pub fn with_bluetooth_adapters(
+        mut self,
+        shared: Option<&str>,
+        rejoin: Option<&str>,
+        proxy: Option<String>,
+    ) -> Self {
         let state = Arc::get_mut(&mut self.0).expect("set before the Home is shared");
-        state.bluetooth_adapter = adapter;
+        let (meter, rejoin) = ble_proxy::resolve_adapter_selectors(shared, rejoin);
+        state.meter_adapter = meter;
+        state.bluetooth_adapter = rejoin;
         state.ble_proxy_url = proxy;
         self
+    }
+
+    /// Sets the Bluetooth adapter (`hci1` or MAC address) lights that left are looked for on,
+    /// and the BLE proxy of matterjs-server they are commissioned again through; `None` for the
+    /// first adapter and the proxy beside the WebSocket API.
+    ///
+    /// # Panics
+    /// Panics once the router or a clone shares this `Home`.
+    #[must_use]
+    pub fn with_rejoin(self, adapter: Option<&str>, proxy: Option<String>) -> Self {
+        self.with_bluetooth_adapters(None, adapter, proxy)
     }
 
     /// Sets the `SwitchBot` CO2 meter, by its Bluetooth address, that [`Self::receive_meter`] listens to.
@@ -649,7 +670,7 @@ impl Home {
     /// Receives the meter's advertisements through `BlueZ` forever, keeping its adapter
     /// powered; returns at once without a meter.
     pub async fn receive_meter(self) {
-        meter::receive(&self.0.meter, self.0.clock).await;
+        meter::receive(&self.0.meter, self.0.meter_adapter.as_ref(), self.0.clock).await;
     }
 
     /// Sets the SESAME that `POST /api/door/unlock` and `/lock` act on, or why there is none.

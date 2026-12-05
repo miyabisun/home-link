@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 
 use crate::{
     AppState, UNPOISONED,
-    ble_proxy::{self, Concern, Radio, Signals},
+    ble_proxy::{self, AdapterSelector, Concern, Radio, Signals},
     rejoin::{self, ATTEMPT_TIMEOUT, COMMISSION_WAIT, MATTER_SERVICE, Reason, Reopen, Sought},
     watcher,
 };
@@ -30,7 +30,7 @@ struct Ear {
 }
 
 impl Ear {
-    async fn open(adapter: Option<&str>, at: i64) -> zbus::Result<Self> {
+    async fn open(adapter: Option<&AdapterSelector>, at: i64) -> zbus::Result<Self> {
         let radio = Radio::open(adapter).await?;
         radio.scan().await?;
         let signals = radio.signals().await?;
@@ -128,7 +128,7 @@ impl Why {
 /// Opens the adapter to listen on, with one line in the log; `again` says why it is opened again
 /// and is cleared once it opens.
 async fn open_ear(state: &AppState, again: &mut Option<(Why, String)>) -> Option<Ear> {
-    let opened = Ear::open(state.bluetooth_adapter.as_deref(), (state.clock)()).await;
+    let opened = Ear::open(state.bluetooth_adapter.as_ref(), (state.clock)()).await;
     let opened = opened
         .inspect_err(|error| tracing::warn!(%error, "rejoin: Bluetooth unavailable"))
         .ok()?;
@@ -332,7 +332,10 @@ async fn attempt(state: &AppState, radio: &Radio, proxy: &str, device: i64) -> A
         "rejoin: commissioning again"
     );
     // The meter's discovery stops only while the proxy is open, at most ATTEMPT_TIMEOUT.
-    let hold = radio.is_first().await.then(|| state.meter.hold());
+    let hold = radio
+        .is_selected_by(state.meter_adapter.as_ref())
+        .await
+        .then(|| state.meter.hold());
     let wait = Duration::from_secs(COMMISSION_WAIT.unsigned_abs());
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
     let serve = Box::pin(async {

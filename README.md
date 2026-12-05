@@ -91,7 +91,8 @@ curl http://127.0.0.1:5011/healthz
 | `SESAME_UUID` | なし | 解錠するSESAMEのUUID（SESAMEアプリの機器の画面にあります）。 |
 | `SESAME_SECRET_KEY` | なし | SESAMEの秘密鍵（32桁の16進数）。SESAMEアプリで共有する鍵のQRコードを上のページで読み取ると得られます。 |
 | `SWITCHBOT_METER_ADDRESS` | なし | 受信するSwitchBot CO2センサー（W4900010）のBluetoothアドレス（例: `AA:BB:CC:DD:EE:01`）。未設定なら受信しません。 |
-| `REJOIN_BLUETOOTH_ADAPTER` | 最初のアダプタ | 登録が外れた照明をBluetoothで探し、登録し直すアダプタの名前（例: `hci1`）。温度計と分けるときや、照明の届く位置に2台目を置くときに設定します。 |
+| `BLUETOOTH_ADAPTER` | 最初のアダプタ | 温度計の受信と登録が外れた照明探しで使うBluetoothアダプタのアドレス（例: `AA:BB:CC:DD:EE:FF`）または名前（例: `hci0`）。アドレスで指定すると、抜き差しで `hci` の番号が変わっても同じアダプタを使い、無い間は他のアダプタを使わずに待ちます。 |
+| `REJOIN_BLUETOOTH_ADAPTER` | `BLUETOOTH_ADAPTER`（未設定なら最初のアダプタ） | 登録が外れた照明をBluetoothで探し、登録し直すアダプタのアドレス（例: `AA:BB:CC:DD:EE:FF`）または名前（例: `hci1`）。温度計と分けるときや、照明の届く位置に2台目を置くときに設定します。 |
 | `MATTER_BLE_PROXY_URL` | `MATTER_SERVER_URL` の `/ws` を `/ble` にしたもの | 登録し直しで使う、matterjs-serverのBLE Proxy。matterjs-serverは `--ble-proxy` で起動しておきます。 |
 | `GSI_URL` | `https://msearch.gsi.go.jp/address-search/AddressSearch` | 住所から座標を引く国土地理院の住所検索API。試験で差し替えるときだけ設定します。 |
 | `OPEN_METEO_URL` | `https://api.open-meteo.com/v1/forecast` | 外気温を取るOpen-MeteoのAPI。試験で差し替えるときだけ設定します。 |
@@ -232,7 +233,7 @@ home-linkは外へ知らせを送りません。userの操作が要る状態は�
   home-link自身がmatterjs-serverのBLE Proxy（`MATTER_BLE_PROXY_URL`）のclientになり、電話のアプリと同じ役を務めます。電話のアプリでの登録もそのまま使えます。
   BlueZにはUUIDで絞らずにdiscoveryを頼み、聞いた広告からhome-linkが選びます。BlueZ 5.87は、UUIDを指定したdiscoveryの最中に広告を受けると落ちるためです（[bluez#2282](https://github.com/bluez/bluez/issues/2282)）。
   BlueZが起動し直したときや、アダプタが抜き差し・resetされたときは、探し直します。登録し直しを1回試すたびに、アダプタを開き直します。
-  探している間も、使っているアダプタがBlueZから消えたら、今のアダプタ（`REJOIN_BLUETOOTH_ADAPTER`、無ければ最初のもの）で開き直します。BlueZからの消えた通知を受け損ねても、5秒ごとの確かめで気づきます。
+  探している間も、使っているアダプタがBlueZから消えたら、今のアダプタ（`REJOIN_BLUETOOTH_ADAPTER`、`BLUETOOTH_ADAPTER`、無ければ最初のもの）で開き直します。BlueZからの消えた通知を受け損ねても、5秒ごとの確かめで気づきます。
   探している照明の広告を60秒聞かなければ、原因を問わず開き直し、BlueZが既に知る広告も読み直します。開き直したときは、ログに `rejoin: adapter opened again`（`adapter`・`previous`・`why`）を1行書きます。
   照明とBluetoothでつないでいる間は、discoveryを止めます。UB500（RTL8761BU）は、つないだまま探すと応答しなくなり、resetされるためです。
 - 登録し直した照明は台帳の同じ行（名前・label）へ戻ります。外れてから戻るまでの区間は履歴に残ります。
