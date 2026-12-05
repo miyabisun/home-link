@@ -8835,3 +8835,312 @@ async fn reconnect_device_interviews_node_and_reports_outcome() {
             .any(|c| c["command"] == "interview_node" && c["args"]["node_id"] == 9)
     );
 }
+
+async fn wait_for_switch_count(
+    commands: &Arc<Mutex<Vec<Value>>>,
+    node: u64,
+    command: &str,
+    expected: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = switches(commands)
+            .iter()
+            .filter(|s| **s == (json!(node), json!(1), json!(command)))
+            .count();
+        if count >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} {command} commands on node {node} (got {count})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn unanswered_label_and_scene_off_retries_until_answered_and_stops_when_turned_on() {
+    // Part A: direct label off retries only the unanswered light and stops once it answers.
+    let fake = Fake {
+        silent_for: vec![((5, 1), 2)],
+        ..Fake::default()
+    };
+    let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
+    let (db, sql) = ledger();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_schedule_retry(Duration::from_millis(100));
+    let app = home.router();
+    let room = create_label(&app, json!({ "name": "room" })).await;
+    for (vendor, serial) in [("Tapo", TAPO), ("Plugco", "plug-a")] {
+        let device = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": vendor, "serial_number": serial }),
+        )
+        .await;
+        assert_eq!(assign(&app, &device, &[&room]).await.0, StatusCode::OK);
+    }
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/off", room["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &body["switched"], &body["no_response"]),
+        (StatusCode::OK, &json!(1), &json!(1)),
+        "{body}"
+    );
+    wait_for_switch_count(&commands, 5, "Off", 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let offs = |node: u64| {
+        switches(&commands)
+            .iter()
+            .filter(|s| **s == (json!(node), json!(1), json!("Off")))
+            .count()
+    };
+    assert_eq!(
+        (offs(5), offs(20)),
+        (3, 1),
+        "unanswered light retried once and stopped; answered plug not sent again"
+    );
+
+    // Part B: scene off on a single-light label cancelled when the same label is turned ON.
+    let fake = Fake {
+        silent_for: vec![((5, 1), 2)],
+        ..Fake::default()
+    };
+    let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
+    let (db, sql) = ledger();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_config(config_from_yaml("scenes:\n  おやすみ:\n    - off: room\n"))
+        .with_schedule_retry(Duration::from_millis(300));
+    let app = home.router();
+    let room = create_label(&app, json!({ "name": "room" })).await;
+    let tapo = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": TAPO }),
+    )
+    .await;
+    assert_eq!(assign(&app, &tapo, &[&room]).await.0, StatusCode::OK);
+    sql.execute(
+        "UPDATE labels SET \"on\" = 1 WHERE id = ?1",
+        [room["id"].as_i64().unwrap()],
+    )
+    .unwrap();
+
+    let (status, _) = call(&app, "POST", "/api/scenes/おやすみ/run", None).await;
+    assert_eq!(status, StatusCode::OK, "scene ran");
+    // Immediately turn the same label ON before the off retry fires.
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/on", room["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &body["switched"]),
+        (StatusCode::OK, &json!(1)),
+        "{body}"
+    );
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let count = |cmd: &str| {
+        switches(&commands)
+            .iter()
+            .filter(|s| **s == (json!(5), json!(1), json!(cmd)))
+            .count()
+    };
+    assert_eq!(
+        (count("Off"), count("On")),
+        (2, 1),
+        "no Off retry sent after the label was turned ON"
+    );
+    assert_eq!(
+        label_states(&app).await,
+        [(json!("room"), json!(true))],
+        "label stays ON"
+    );
+}
+
+#[tokio::test]
+async fn unanswered_label_on_retries_until_answered() {
+    let fake = Fake {
+        silent_for: vec![((5, 1), 2)],
+        ..Fake::default()
+    };
+    let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
+    let (db, sql) = ledger();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_schedule_retry(Duration::from_millis(100));
+    let app = home.router();
+    let room = create_label(&app, json!({ "name": "room" })).await;
+    for (vendor, serial) in [("Tapo", TAPO), ("Plugco", "plug-a")] {
+        let device = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": vendor, "serial_number": serial }),
+        )
+        .await;
+        assert_eq!(assign(&app, &device, &[&room]).await.0, StatusCode::OK);
+    }
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/on", room["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &body["switched"], &body["no_response"]),
+        (StatusCode::OK, &json!(1), &json!(1)),
+        "{body}"
+    );
+    wait_for_switch_count(&commands, 5, "On", 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ons = |node: u64| {
+        switches(&commands)
+            .iter()
+            .filter(|s| **s == (json!(node), json!(1), json!("On")))
+            .count()
+    };
+    assert_eq!(
+        (ons(5), ons(20)),
+        (3, 1),
+        "unanswered light retried once on ON and stopped"
+    );
+}
+
+#[tokio::test]
+async fn unanswered_label_on_retry_stops_when_turned_off() {
+    let fake = Fake {
+        silent_for: vec![((5, 1), 2)],
+        ..Fake::default()
+    };
+    let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
+    let (db, sql) = ledger();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_schedule_retry(Duration::from_millis(300));
+    let app = home.router();
+    let room = create_label(&app, json!({ "name": "room" })).await;
+    let tapo = add_device(
+        &app,
+        &sql,
+        json!({ "vendor": "Tapo", "serial_number": TAPO }),
+    )
+    .await;
+    assert_eq!(assign(&app, &tapo, &[&room]).await.0, StatusCode::OK);
+    sql.execute(
+        "UPDATE labels SET \"on\" = 0 WHERE id = ?1",
+        [room["id"].as_i64().unwrap()],
+    )
+    .unwrap();
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/on", room["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &body["no_response"]),
+        (StatusCode::OK, &json!(1)),
+        "{body}"
+    );
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/off", room["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, &body["switched"]),
+        (StatusCode::OK, &json!(1)),
+        "{body}"
+    );
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let count = |cmd: &str| {
+        switches(&commands)
+            .iter()
+            .filter(|s| **s == (json!(5), json!(1), json!(cmd)))
+            .count()
+    };
+    assert_eq!(
+        (count("On"), count("Off")),
+        (2, 1),
+        "no On retry sent after the label was turned OFF"
+    );
+    assert_eq!(
+        label_states(&app).await,
+        [(json!("room"), json!(false))],
+        "label stays OFF"
+    );
+}
+
+#[tokio::test]
+async fn unanswered_override_release_retries_as_release_not_toggle() {
+    let fake = Fake {
+        silent_for: vec![((5, 1), 2)],
+        ..Fake::default()
+    };
+    let (addr, commands, _) = fake_light_server(plug_nodes(), fake).await;
+    let (db, sql) = ledger();
+    let home = home_link::Home::new(db, Some(format!("ws://{addr}/ws")))
+        .with_schedule_retry(Duration::from_millis(100));
+    let app = home.router();
+    let game = create_label(
+        &app,
+        json!({ "name": "game", "override_level": 200, "override_kelvin": 5000 }),
+    )
+    .await;
+    for (vendor, serial) in [("Tapo", TAPO), ("Plugco", "plug-a")] {
+        let device = add_device(
+            &app,
+            &sql,
+            json!({ "vendor": vendor, "serial_number": serial }),
+        )
+        .await;
+        assert_eq!(assign(&app, &device, &[&game]).await.0, StatusCode::OK);
+    }
+    sql.execute(
+        "UPDATE labels SET \"on\" = 1 WHERE id = ?1",
+        [game["id"].as_i64().unwrap()],
+    )
+    .unwrap();
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/labels/{}/toggle", game["id"]),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            &body["action"],
+            &body["switched"],
+            &body["no_response"]
+        ),
+        (StatusCode::OK, &json!("release"), &json!(1), &json!(1)),
+        "{body}"
+    );
+    wait_for_switch_count(&commands, 5, "Off", 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let count = |node: u64, cmd: &str| {
+        switches(&commands)
+            .iter()
+            .filter(|s| **s == (json!(node), json!(1), json!(cmd)))
+            .count()
+    };
+    assert_eq!(
+        (count(5, "Off"), count(5, "On"), count(20, "Off")),
+        (3, 0, 1),
+        "release retry sends Off to the missed light, never toggling back On"
+    );
+}

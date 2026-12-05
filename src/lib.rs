@@ -484,6 +484,8 @@ struct AppState {
     schedule_retry: Duration,
     /// Held by each label's scheduled switches in turn, so they run in their minutes' order.
     schedule_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Monotonic counter bumped on each new switch of a label, cancelling older in-flight retries.
+    label_generations: Mutex<HashMap<i64, u64>>,
     /// The room's `SwitchBot` CO2 meter, if one is configured.
     meter: meter::Meter,
     /// Held through one run so a switch and the loop do not send at once.
@@ -602,6 +604,7 @@ impl Home {
             last_schedule: Mutex::new(None),
             schedule_retry: SCHEDULE_RETRY,
             schedule_locks: Mutex::new(HashMap::new()),
+            label_generations: Mutex::new(HashMap::new()),
             tasks: Mutex::new(std::collections::BTreeMap::new()),
             meter: meter::Meter::new(None),
             aircon_busy: tokio::sync::Mutex::new(()),
@@ -3206,6 +3209,97 @@ enum Op {
     Toggle(Option<bool>),
 }
 
+/// The concrete direction a label switch carries out, resolved once from [`Op`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelAction {
+    On,
+    Off,
+    Release,
+}
+
+impl LabelAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Release => "release",
+        }
+    }
+
+    const fn resolve(op: Op, current_on: Option<bool>, fixed: bool) -> Self {
+        match op {
+            Op::On => Self::On,
+            Op::Off => Self::Off,
+            Op::Toggle(seen) => {
+                let is_on = match seen {
+                    Some(v) => v,
+                    None => matches!(current_on, Some(true)),
+                };
+                match is_on {
+                    false => Self::On,
+                    true if fixed => Self::Release,
+                    true => Self::Off,
+                }
+            }
+        }
+    }
+}
+
+/// Recorded state of a label row when checking whether a retry may proceed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelState {
+    Missing,
+    Unset,
+    On,
+    Off,
+}
+
+impl LabelState {
+    const fn of(on: Option<bool>) -> Self {
+        match on {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::Unset,
+        }
+    }
+
+    fn from_value(value: &serde_json::Value) -> Self {
+        Self::of(value.as_bool())
+    }
+}
+
+/// Whether a label switch retry may still send: only while no newer switch ran for the label
+/// and its recorded state still matches what the last attempt left behind.
+fn retry_still_valid(
+    current_generation: u64,
+    started_generation: u64,
+    current_state: LabelState,
+    left_state: LabelState,
+) -> bool {
+    current_generation == started_generation
+        && current_state != LabelState::Missing
+        && current_state == left_state
+}
+
+/// Records a new top-level operation on `label`, returning its generation so older retries stop.
+fn bump_label_generation(state: &AppState, label: i64) -> u64 {
+    let mut generations = state.label_generations.lock().expect(UNPOISONED);
+    let entry = generations.entry(label).or_insert(0);
+    *entry += 1;
+    *entry
+}
+
+/// Current operation generation of `label`.
+fn label_generation(state: &AppState, label: i64) -> u64 {
+    state
+        .label_generations
+        .lock()
+        .expect(UNPOISONED)
+        .get(&label)
+        .copied()
+        .unwrap_or(0)
+}
+
 async fn label_on(
     State(state): State<Db>,
     Path(id): Path<i64>,
@@ -3388,52 +3482,138 @@ fn due_schedules(
     Ok(due)
 }
 
-/// Switches label `label` on or off for its schedule, then sends again to the devices that
-/// did not answer, or to all when matterjs-server could not be reached, up to
-/// `SCHEDULE_RETRIES` times: unless the label was switched otherwise meanwhile.
-async fn run_schedule(state: &AppState, label: i64, on: bool, sent: impl FnOnce()) {
-    let op = if on { Op::On } else { Op::Off };
-    let mut only: Option<Vec<(u64, u16)>> = None;
-    let mut left = None;
-    // Told once the first send is over, however it ended.
-    let mut first = Some(OnDrop(Some(sent)));
-    for attempt in 0..=SCHEDULE_RETRIES {
-        if attempt > 0 {
-            drop(first.take());
-            tokio::time::sleep(state.schedule_retry).await;
-            let now = find_label(&state.db.lock().expect(UNPOISONED), label).map(|l| l.traits.on);
-            if now.ok() != left {
+/// Sends `action` again to `only` (or all devices when `None`) up to `SCHEDULE_RETRIES` times,
+/// waiting `state.schedule_retry` before each retry: stopping as soon as every device answers
+/// or the label is operated again.
+async fn retry_label_switch(
+    state: &AppState,
+    label: i64,
+    action: LabelAction,
+    trigger: &'static str,
+    generation: u64,
+    mut left_state: LabelState,
+    mut only: Option<Vec<(u64, u16)>>,
+) {
+    for attempt in 1..=SCHEDULE_RETRIES {
+        tokio::time::sleep(state.schedule_retry).await;
+        let current_gen = label_generation(state, label);
+        let current_state = find_label(&state.db.lock().expect(UNPOISONED), label)
+            .map_or(LabelState::Missing, |l| LabelState::of(l.traits.on));
+        if !retry_still_valid(current_gen, generation, current_state, left_state) {
+            tracing::info!(
+                label,
+                action = action.as_str(),
+                trigger,
+                "label switched otherwise; retry stopped"
+            );
+            return;
+        }
+        match switch_label_action(state, label, action, only.as_deref()).await {
+            Ok(body) => {
                 tracing::info!(
                     label,
-                    on,
-                    "label switched otherwise; schedule not sent again"
+                    action = action.as_str(),
+                    trigger,
+                    attempt,
+                    switched = %body["switched"],
+                    no_response = %body["no_response"],
+                    "label switch retried"
                 );
-                return;
-            }
-        }
-        match switch_label_among(state, label, op, only.as_deref()).await {
-            Ok(body) => {
-                tracing::info!(label, on, attempt, switched = %body["switched"], "label switched on schedule");
                 let missed = missed_devices(&body);
                 if missed.is_empty() {
                     return;
                 }
-                left = serde_json::from_value(body["on"].clone()).ok();
+                left_state = LabelState::from_value(&body["on"]);
                 only = Some(missed);
             }
             Err(error) if error.1 == "matter_server_unreachable" => {
-                tracing::warn!(label, on, attempt, error = error.1, "label schedule failed");
-                left = find_label(&state.db.lock().expect(UNPOISONED), label)
-                    .ok()
-                    .map(|l| l.traits.on);
+                tracing::warn!(
+                    label,
+                    action = action.as_str(),
+                    trigger,
+                    attempt,
+                    error = error.1,
+                    "label switch retry failed"
+                );
+                left_state = find_label(&state.db.lock().expect(UNPOISONED), label)
+                    .map_or(LabelState::Missing, |l| LabelState::of(l.traits.on));
             }
             Err(error) => {
-                tracing::warn!(label, on, attempt, error = error.1, "label schedule failed");
+                tracing::warn!(
+                    label,
+                    action = action.as_str(),
+                    trigger,
+                    attempt,
+                    error = error.1,
+                    "label switch retry failed"
+                );
                 return;
             }
         }
     }
-    tracing::warn!(label, on, "label schedule left devices that never answered");
+    tracing::warn!(
+        label,
+        action = action.as_str(),
+        trigger,
+        "label switch left devices that never answered"
+    );
+}
+
+/// Switches label `label` on or off for its schedule, then sends again to the devices that
+/// did not answer, or to all when matterjs-server could not be reached, up to
+/// `SCHEDULE_RETRIES` times: unless the label was switched otherwise meanwhile.
+async fn run_schedule(state: &AppState, label: i64, on: bool, sent: impl FnOnce()) {
+    let action = if on {
+        LabelAction::On
+    } else {
+        LabelAction::Off
+    };
+    let generation = bump_label_generation(state, label);
+    // Told once the first send is over, however it ended.
+    let mut first = Some(OnDrop(Some(sent)));
+    let (left_state, only) = match switch_label_action(state, label, action, None).await {
+        Ok(body) => {
+            tracing::info!(
+                label,
+                on,
+                attempt = 0usize,
+                switched = %body["switched"],
+                "label switched on schedule"
+            );
+            let missed = missed_devices(&body);
+            if missed.is_empty() {
+                return;
+            }
+            (LabelState::from_value(&body["on"]), Some(missed))
+        }
+        Err(error) if error.1 == "matter_server_unreachable" => {
+            tracing::warn!(
+                label,
+                on,
+                attempt = 0usize,
+                error = error.1,
+                "label schedule failed"
+            );
+            let left_state = find_label(&state.db.lock().expect(UNPOISONED), label)
+                .map_or(LabelState::Missing, |l| LabelState::of(l.traits.on));
+            (left_state, None)
+        }
+        Err(error) => {
+            tracing::warn!(
+                label,
+                on,
+                attempt = 0usize,
+                error = error.1,
+                "label schedule failed"
+            );
+            return;
+        }
+    };
+    drop(first.take());
+    retry_label_switch(
+        state, label, action, "schedule", generation, left_state, only,
+    )
+    .await;
 }
 
 /// Calls its function when dropped.
@@ -3475,36 +3655,70 @@ fn missed_devices(body: &serde_json::Value) -> Vec<(u64, u16)> {
 ///
 /// A label takes its new state as soon as the switch reaches one of its devices, before any
 /// values are sent: values that cannot be sent are that light's result, not the request's.
-async fn switch_label(state: &AppState, id: i64, op: Op) -> ApiResult<serde_json::Value> {
-    switch_label_among(state, id, op, None).await
+/// Unanswered devices are retried in the background through the same retry loop as schedules,
+/// stopping once they answer or the label is operated again.
+async fn switch_label(state: &Db, id: i64, op: Op) -> ApiResult<serde_json::Value> {
+    let generation = bump_label_generation(state, id);
+    let (action, body) = switch_label_among(state, id, op, None).await?;
+    let missed = missed_devices(&body);
+    if !missed.is_empty() && label_generation(state, id) == generation {
+        let left_state = LabelState::from_value(&body["on"]);
+        let state = state.clone();
+        tokio::spawn(async move {
+            retry_label_switch(
+                &state,
+                id,
+                action,
+                "label",
+                generation,
+                left_state,
+                Some(missed),
+            )
+            .await;
+        });
+    }
+    Ok(body)
 }
 
-/// `switch_label` over the label's devices at `only`'s node and endpoint, or all of them.
+/// `switch_label` over the label's devices at `only`'s node and endpoint, or all of them,
+/// returning the resolved direction along with the response.
 async fn switch_label_among(
     state: &AppState,
     id: i64,
     op: Op,
     only: Option<&[(u64, u16)]>,
+) -> ApiResult<(LabelAction, serde_json::Value)> {
+    let switch = LabelSwitch::load(state, id, only)?;
+    let fixed = switch.label.traits.override_level.is_some();
+    let action = LabelAction::resolve(op, switch.label.traits.on, fixed);
+    let body = run_label_action(state, switch, action).await?;
+    Ok((action, body))
+}
+
+/// Executes a resolved [`LabelAction`] over `only` (or all devices of label `id`).
+async fn switch_label_action(
+    state: &AppState,
+    id: i64,
+    action: LabelAction,
+    only: Option<&[(u64, u16)]>,
 ) -> ApiResult<serde_json::Value> {
     let switch = LabelSwitch::load(state, id, only)?;
+    run_label_action(state, switch, action).await
+}
+
+async fn run_label_action(
+    state: &AppState,
+    switch: LabelSwitch<'_>,
+    action: LabelAction,
+) -> ApiResult<serde_json::Value> {
     let url = matter_url(state)?;
-    let fixed = switch.label.traits.override_level.is_some();
-    let action = match op {
-        Op::On => "on",
-        Op::Off => "off",
-        Op::Toggle(seen) => match seen.unwrap_or(switch.label.traits.on == Some(true)) {
-            false => "on",
-            true if fixed => "release",
-            true => "off",
-        },
-    };
     let deadline = link::budget();
     let run = match action {
-        "on" => switch.on(state, url, deadline).await?,
-        "off" => switch.off(state, url, deadline).await?,
-        _ => switch.release(state, url, deadline).await?,
+        LabelAction::On => switch.on(state, url, deadline).await?,
+        LabelAction::Off => switch.off(state, url, deadline).await?,
+        LabelAction::Release => switch.release(state, url, deadline).await?,
     };
-    switch.report(state, action, run)
+    switch.report(state, action.as_str(), run)
 }
 
 /// What a label's switch needs: the light curve, ledger and labels as they were, the label and its devices.
@@ -3720,6 +3934,11 @@ impl<'a> LabelSwitch<'a> {
             &reached,
         );
         set_labels(state, &ended, false)?;
+        for &other in &ended {
+            if other != self.label.id {
+                bump_label_generation(state, other);
+            }
+        }
         Ok(LabelRun {
             results: switched
                 .results
@@ -4022,10 +4241,14 @@ async fn switch_lights(
     let reached = reached(&devices, &nodes, &switched.results, |o| {
         *o == matter::Outcome::Accepted
     });
-    let candidates = labels
+    let candidates: Vec<i64> = labels
         .iter()
         .filter(|l| !on || l.traits.override_level.is_none())
-        .map(|l| l.id);
+        .map(|l| l.id)
+        .collect();
+    for &id in &candidates {
+        bump_label_generation(state, id);
+    }
     set_labels(state, &settled(candidates, &devices, &reached), on)?;
     let (lights, outcomes): (Vec<_>, Vec<_>) = switched.results.into_iter().unzip();
     let on_now = lights
@@ -5276,4 +5499,76 @@ async fn delete_phone(State(state): State<Db>, Path(id): Path<String>) -> ApiRes
     }
     store(&db, PHONES, &phones)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn label_action_resolves_on_off_and_toggle_directions() {
+        assert_eq!(
+            LabelAction::resolve(Op::On, Some(true), true),
+            LabelAction::On,
+            "explicit on"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Off, Some(true), true),
+            LabelAction::Off,
+            "explicit off"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Toggle(None), Some(false), false),
+            LabelAction::On,
+            "toggle from off turns on"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Toggle(None), None, true),
+            LabelAction::On,
+            "toggle from unset turns on"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Toggle(None), Some(true), false),
+            LabelAction::Off,
+            "toggle non-override from on turns off"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Toggle(None), Some(true), true),
+            LabelAction::Release,
+            "toggle override from on releases"
+        );
+        assert_eq!(
+            LabelAction::resolve(Op::Toggle(Some(true)), Some(false), true),
+            LabelAction::Release,
+            "toggle follows seen state when provided"
+        );
+    }
+
+    #[test]
+    fn retry_stops_when_generation_or_label_state_changes() {
+        assert!(
+            retry_still_valid(3, 3, LabelState::Off, LabelState::Off),
+            "same generation and same state continues"
+        );
+        assert!(
+            retry_still_valid(3, 3, LabelState::Unset, LabelState::Unset),
+            "same generation and unset state continues"
+        );
+        assert!(
+            !retry_still_valid(4, 3, LabelState::On, LabelState::On),
+            "newer operation on same label stops retry even when recorded state stayed unchanged"
+        );
+        assert!(
+            !retry_still_valid(3, 3, LabelState::On, LabelState::Off),
+            "state changed in ledger stops retry"
+        );
+        assert!(
+            !retry_still_valid(3, 3, LabelState::Missing, LabelState::Off),
+            "deleted label stops retry"
+        );
+        assert!(
+            !retry_still_valid(3, 3, LabelState::Missing, LabelState::Missing),
+            "missing label never retries"
+        );
+    }
 }
